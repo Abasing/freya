@@ -23,18 +23,9 @@ use ash::{
     },
     vk::{
         API_VERSION_1_0,
-        AccessFlags,
         ApplicationInfo,
         ColorSpaceKHR,
-        CommandBuffer,
-        CommandBufferAllocateInfo,
-        CommandBufferBeginInfo,
-        CommandBufferLevel,
-        CommandPool,
-        CommandPoolCreateFlags,
-        CommandPoolCreateInfo,
         CompositeAlphaFlagsKHR,
-        DependencyFlags,
         DeviceCreateInfo,
         DeviceQueueCreateInfo,
         Extent2D,
@@ -44,25 +35,20 @@ use ash::{
         Format,
         Handle,
         Image,
-        ImageAspectFlags,
-        ImageLayout,
-        ImageMemoryBarrier,
-        ImageSubresourceRange,
         ImageUsageFlags,
         InstanceCreateInfo,
         KHR_SWAPCHAIN_NAME,
         PhysicalDevice,
         PhysicalDeviceFeatures,
         PhysicalDeviceType,
-        PipelineStageFlags,
         PresentInfoKHR,
         PresentModeKHR,
+        QUEUE_FAMILY_IGNORED,
         Queue,
         QueueFlags,
         Semaphore,
         SemaphoreCreateInfo,
         SharingMode,
-        SubmitInfo,
         SurfaceKHR,
         SwapchainCreateInfoKHR,
         SwapchainKHR,
@@ -80,7 +66,12 @@ use freya_engine::prelude::{
     SurfaceOrigin,
     backend_render_targets,
     direct_contexts,
-    gpu::ContextOptions,
+    gpu::{
+        ContextOptions,
+        FlushInfo,
+        SemaphoresSubmitted,
+        backend_semaphores,
+    },
     vk,
 };
 use raw_window_handle::{
@@ -317,10 +308,8 @@ pub struct VulkanDriver {
     transparent: bool,
     wayland: bool,
     image_available_semaphore: Semaphore,
-    render_finished_semaphore: Semaphore,
+    render_finished_semaphores: Vec<Semaphore>,
     in_flight_fence: Fence,
-    cmd_buf: CommandBuffer,
-    cmd_pool: CommandPool,
     gpu_cache_purged: bool,
 }
 
@@ -332,9 +321,10 @@ impl Drop for VulkanDriver {
         unsafe {
             let _ = device.device_wait_idle();
             device.destroy_semaphore(self.image_available_semaphore, None);
-            device.destroy_semaphore(self.render_finished_semaphore, None);
+            for semaphore in &self.render_finished_semaphores {
+                device.destroy_semaphore(*semaphore, None);
+            }
             device.destroy_fence(self.in_flight_fence, None);
-            device.destroy_command_pool(self.cmd_pool, None);
             self.shared
                 .swapchain_fns
                 .destroy_swapchain(self.swapchain, None);
@@ -377,10 +367,8 @@ impl VulkanDriver {
             transparent,
             wayland,
             image_available_semaphore: Semaphore::null(),
-            render_finished_semaphore: Semaphore::null(),
+            render_finished_semaphores: Vec::new(),
             in_flight_fence: Fence::null(),
-            cmd_buf: CommandBuffer::null(),
-            cmd_pool: CommandPool::null(),
             gpu_cache_purged: false,
         };
 
@@ -396,30 +384,11 @@ impl VulkanDriver {
         driver.swapchain_images = swapchain_images;
         driver.swapchain_extent = swapchain_extent;
 
-        let (image_available_semaphore, render_finished_semaphore, in_flight_fence) =
+        let (image_available_semaphore, in_flight_fence) =
             create_sync_objects(&driver.shared.device)?;
         driver.image_available_semaphore = image_available_semaphore;
-        driver.render_finished_semaphore = render_finished_semaphore;
         driver.in_flight_fence = in_flight_fence;
-
-        driver.cmd_pool = unsafe {
-            driver.shared.device.create_command_pool(
-                &CommandPoolCreateInfo::default().flags(
-                    CommandPoolCreateFlags::TRANSIENT
-                        | CommandPoolCreateFlags::RESET_COMMAND_BUFFER,
-                ),
-                None,
-            )?
-        };
-
-        driver.cmd_buf = unsafe {
-            driver.shared.device.allocate_command_buffers(
-                &CommandBufferAllocateInfo::default()
-                    .command_pool(driver.cmd_pool)
-                    .level(CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )?[0]
-        };
+        driver.ensure_render_finished_semaphores()?;
 
         Ok((driver, window))
     }
@@ -427,6 +396,18 @@ impl VulkanDriver {
     /// Return the GPU name.
     pub(crate) fn gpu_name(&self) -> &str {
         &self.shared.gpu_name
+    }
+
+    fn ensure_render_finished_semaphores(&mut self) -> Result<(), ash::vk::Result> {
+        while self.render_finished_semaphores.len() < self.swapchain_images.len() {
+            let semaphore = unsafe {
+                self.shared
+                    .device
+                    .create_semaphore(&SemaphoreCreateInfo::default(), None)?
+            };
+            self.render_finished_semaphores.push(semaphore);
+        }
+        Ok(())
     }
 
     fn recreate_swapchain(&mut self, size: PhysicalSize<u32>) -> Result<(), DriverError> {
@@ -457,7 +438,8 @@ impl VulkanDriver {
                 .swapchain_fns
                 .destroy_swapchain(old_swapchain, None);
         }
-        Ok(())
+        self.ensure_render_finished_semaphores()
+            .map_err(Self::vulkan_to_driver_error)
     }
 
     pub fn present(
@@ -487,11 +469,13 @@ impl VulkanDriver {
         } {
             Ok(acquired) => acquired,
             Err(ash::vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                tracing::warn!(?size, "Vulkan swapchain out of date on acquire");
                 self.recreate_swapchain(size)?;
                 window.request_redraw();
                 return Ok(());
             }
             Err(ash::vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                tracing::warn!(?size, "Vulkan surface lost on acquire");
                 self.recreate_surface(window, size)?;
                 window.request_redraw();
                 return Ok(());
@@ -543,61 +527,46 @@ impl VulkanDriver {
         )
         .ok_or(DriverError::DeviceLost)?;
 
+        let image_available =
+            unsafe { backend_semaphores::make_vk(self.image_available_semaphore.as_raw() as _) };
+        if !surface.wait(&[image_available], false) {
+            tracing::error!("Skia cannot wait on the Vulkan image-available semaphore");
+            return Err(DriverError::DeviceLost);
+        }
+
         render(&mut surface);
 
         window.pre_present_notify();
 
-        self.shared.gr_context.borrow_mut().flush_and_submit();
+        let render_finished_semaphore = self.render_finished_semaphores[image_index as usize];
+        let mut signal_semaphores =
+            [unsafe { backend_semaphores::make_vk(render_finished_semaphore.as_raw() as _) }];
+        let mut flush_info = FlushInfo::default();
+        unsafe { flush_info.set_signal_semaphores(&mut signal_semaphores) };
+        let present_state = vk::mutable_texture_states::new_vulkan(
+            vk::ImageLayout::PRESENT_SRC_KHR,
+            QUEUE_FAMILY_IGNORED,
+        );
 
-        unsafe {
-            self.shared
-                .device
-                .begin_command_buffer(self.cmd_buf, &CommandBufferBeginInfo::default())
-                .map_err(Self::vulkan_to_driver_error)?;
+        let mut gr_context = self.shared.gr_context.borrow_mut();
+        let semaphores_submitted = gr_context.flush_surface_with_texture_state(
+            &mut surface,
+            &flush_info,
+            Some(&present_state),
+        );
+        let submitted = gr_context.submit(None);
+        drop(gr_context);
 
-            let image_barrier = ImageMemoryBarrier::default()
-                .src_access_mask(AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(AccessFlags::MEMORY_READ)
-                .old_layout(ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .new_layout(ImageLayout::PRESENT_SRC_KHR)
-                .image(image)
-                .subresource_range(ImageSubresourceRange {
-                    aspect_mask: ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-
-            self.shared.device.cmd_pipeline_barrier(
-                self.cmd_buf,
-                PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                PipelineStageFlags::BOTTOM_OF_PIPE,
-                DependencyFlags::empty(),
-                &[],
-                &[],
-                &[image_barrier],
+        if semaphores_submitted != SemaphoresSubmitted::Yes || !submitted {
+            tracing::error!(
+                ?semaphores_submitted,
+                submitted,
+                "Skia failed to submit the Vulkan frame"
             );
-
-            self.shared
-                .device
-                .end_command_buffer(self.cmd_buf)
-                .map_err(Self::vulkan_to_driver_error)?;
-        };
-
-        let wait_semaphores = [self.image_available_semaphore];
-        let wait_stages = [PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-
-        let signal_semaphores = [self.render_finished_semaphore];
-
-        let submit_infos = [SubmitInfo::default()
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .command_buffers(std::slice::from_ref(&self.cmd_buf))
-            .signal_semaphores(&signal_semaphores)];
+            return Err(DriverError::DeviceLost);
+        }
 
         unsafe {
-            // Reset the fence before submission.
             self.shared
                 .device
                 .reset_fences(&[self.in_flight_fence])
@@ -605,14 +574,15 @@ impl VulkanDriver {
 
             self.shared
                 .device
-                .queue_submit(self.shared.queue, &submit_infos, self.in_flight_fence)
+                .queue_submit(self.shared.queue, &[], self.in_flight_fence)
                 .map_err(Self::vulkan_to_driver_error)?;
         };
 
+        let wait_semaphores = [render_finished_semaphore];
         let swapchains = [self.swapchain];
         let image_indices = [image_index];
         let present_info = PresentInfoKHR::default()
-            .wait_semaphores(&signal_semaphores)
+            .wait_semaphores(&wait_semaphores)
             .swapchains(&swapchains)
             .image_indices(&image_indices);
 
@@ -624,22 +594,30 @@ impl VulkanDriver {
 
         drop(surface);
 
-        match result {
-            Ok(_) => {}
+        let present_suboptimal = match result {
+            Ok(present_suboptimal) => present_suboptimal,
             Err(ash::vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                tracing::warn!(?size, "Vulkan swapchain out of date on present");
                 self.recreate_swapchain(size)?;
                 window.request_redraw();
                 return Ok(());
             }
             Err(ash::vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                tracing::warn!(?size, "Vulkan surface lost on present");
                 self.recreate_surface(window, size)?;
                 window.request_redraw();
                 return Ok(());
             }
             Err(error) => return Err(Self::vulkan_to_driver_error(error)),
-        }
+        };
 
-        if suboptimal {
+        if suboptimal || present_suboptimal {
+            tracing::warn!(
+                ?size,
+                acquire = suboptimal,
+                present = present_suboptimal,
+                "Vulkan swapchain suboptimal"
+            );
             self.recreate_swapchain(size)?;
         }
 
@@ -678,6 +656,7 @@ impl VulkanDriver {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
+        tracing::debug!(?size, "Resizing Vulkan swapchain");
         self.recreate_swapchain(size)
     }
 
@@ -963,6 +942,17 @@ fn create_swapchain(
         .clipped(true)
         .old_swapchain(old_swapchain.unwrap_or(SwapchainKHR::null()));
 
+    tracing::info!(
+        ?present_modes,
+        ?present_mode,
+        image_count,
+        min_image_count = surface_caps.min_image_count,
+        max_image_count = surface_caps.max_image_count,
+        ?extent,
+        ?composite_alpha,
+        "Creating Vulkan swapchain"
+    );
+
     let swapchain = unsafe { shared.swapchain_fns.create_swapchain(&create_info, None)? };
     let images = unsafe { shared.swapchain_fns.get_swapchain_images(swapchain)? };
 
@@ -1038,19 +1028,12 @@ fn create_gr_context(
     Ok(gr_context)
 }
 
-fn create_sync_objects(
-    device: &Device,
-) -> Result<(Semaphore, Semaphore, Fence), Box<dyn std::error::Error>> {
+fn create_sync_objects(device: &Device) -> Result<(Semaphore, Fence), Box<dyn std::error::Error>> {
     let semaphore_info = SemaphoreCreateInfo::default();
     let fence_info = FenceCreateInfo::default().flags(FenceCreateFlags::SIGNALED);
 
     let image_available_semaphore = unsafe { device.create_semaphore(&semaphore_info, None)? };
-    let render_finished_semaphore = unsafe { device.create_semaphore(&semaphore_info, None)? };
     let in_flight_fence = unsafe { device.create_fence(&fence_info, None)? };
 
-    Ok((
-        image_available_semaphore,
-        render_finished_semaphore,
-        in_flight_fence,
-    ))
+    Ok((image_available_semaphore, in_flight_fence))
 }
