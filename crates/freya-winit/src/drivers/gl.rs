@@ -250,6 +250,10 @@ impl OpenGLDriver {
             })
         };
         let gpu_name = gl_string(RENDERER);
+        #[cfg(target_os = "windows")]
+        let supports_composition = Some(wgl::CompositionQuery::new().supports(gl_config));
+        #[cfg(not(target_os = "windows"))]
+        let supports_composition: Option<bool> = None;
 
         tracing::info!(
             display = ?gl_config.display().version_string(),
@@ -264,6 +268,7 @@ impl OpenGLDriver {
             float_pixels = gl_config.float_pixels(),
             hardware_accelerated = gl_config.hardware_accelerated(),
             supports_transparency = ?gl_config.supports_transparency(),
+            supports_composition = ?supports_composition,
             single_buffered = gl_surface.is_single_buffered(),
             swap_interval_ok = swap_interval.is_ok(),
             fboid = fb_info.fboid,
@@ -366,13 +371,21 @@ impl OpenGLDriver {
 
     /// Pick the OpenGL config.
     fn pick_config(configs: Box<dyn Iterator<Item = Config> + '_>, transparent: bool) -> Config {
+        #[cfg(target_os = "windows")]
+        let composition = wgl::CompositionQuery::new();
+
         configs
             .min_by_key(|config| {
                 let supports_transparency =
                     transparent && config.supports_transparency().unwrap_or(false);
+                #[cfg(target_os = "windows")]
+                let supports_composition = composition.supports(config);
+                #[cfg(not(target_os = "windows"))]
+                let supports_composition = true;
 
                 (
                     !config.hardware_accelerated(),
+                    !supports_composition,
                     !supports_transparency,
                     config.num_samples(),
                     config.color_buffer_type()
@@ -384,5 +397,72 @@ impl OpenGLDriver {
                 )
             })
             .expect("at least one OpenGL config")
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod wgl {
+    use std::{
+        mem,
+        ptr,
+    };
+
+    use glutin::config::{
+        AsRawConfig,
+        Config,
+        RawConfig,
+    };
+    use windows_sys::Win32::Graphics::{
+        Gdi::{
+            GetDC,
+            HDC,
+            ReleaseDC,
+        },
+        OpenGL::{
+            DescribePixelFormat,
+            PFD_SUPPORT_COMPOSITION,
+            PIXELFORMATDESCRIPTOR,
+        },
+    };
+
+    pub(super) struct CompositionQuery {
+        hdc: HDC,
+    }
+
+    impl CompositionQuery {
+        pub(super) fn new() -> Self {
+            Self {
+                hdc: unsafe { GetDC(ptr::null_mut()) },
+            }
+        }
+
+        pub(super) fn supports(&self, config: &Config) -> bool {
+            let RawConfig::Wgl(index) = config.raw_config() else {
+                return true;
+            };
+            if self.hdc.is_null() {
+                return true;
+            }
+
+            let mut descriptor: PIXELFORMATDESCRIPTOR = unsafe { mem::zeroed() };
+            let described = unsafe {
+                DescribePixelFormat(
+                    self.hdc,
+                    index,
+                    mem::size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+                    &mut descriptor,
+                )
+            };
+
+            described == 0 || descriptor.dwFlags & PFD_SUPPORT_COMPOSITION != 0
+        }
+    }
+
+    impl Drop for CompositionQuery {
+        fn drop(&mut self) {
+            if !self.hdc.is_null() {
+                unsafe { ReleaseDC(ptr::null_mut(), self.hdc) };
+            }
+        }
     }
 }

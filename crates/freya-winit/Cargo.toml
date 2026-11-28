@@ -85,7 +85,11 @@ freya-engine = { workspace = true, features = [
   "gl",
   "vulkan",
 ], optional = true }
-windows-sys = { version = "0.60", features = ["Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.60", features = [
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_OpenGL",
+] }
 
 # Rendering OpenGL + Vulkan (Linux/Windows)
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
