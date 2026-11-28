@@ -180,14 +180,16 @@ impl OpenGLDriver {
                 .build(Some(window_handle)),
         ];
 
-        let not_current_gl_context = context_attributes
-            .iter()
-            .find_map(|attributes| {
+        let (context_profile, not_current_gl_context) = ["core", "compatibility", "gles"]
+            .into_iter()
+            .zip(context_attributes.iter())
+            .find_map(|(profile, attributes)| {
                 unsafe { gl_config.display().create_context(gl_config, attributes) }
                     .inspect_err(|error| {
                         tracing::warn!("Failed to create an OpenGL context: {error}")
                     })
                     .ok()
+                    .map(|context| (profile, context))
             })
             .ok_or("could not create an OpenGL context with any profile")?;
 
@@ -207,9 +209,9 @@ impl OpenGLDriver {
 
         let gl_context = not_current_gl_context.make_current(&gl_surface)?;
 
-        if let Err(error) =
-            gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::MIN))
-        {
+        let swap_interval =
+            gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::MIN));
+        if let Err(error) = &swap_interval {
             tracing::warn!("Failed to enable OpenGL vsync: {error}");
         }
 
@@ -239,12 +241,37 @@ impl OpenGLDriver {
             }
         };
 
-        let renderer = unsafe { GetString(RENDERER) };
-        let gpu_name = (!renderer.is_null()).then(|| {
-            unsafe { CStr::from_ptr(renderer.cast()) }
-                .to_string_lossy()
-                .into_owned()
-        });
+        let gl_string = |name: GLenum| {
+            let value = unsafe { GetString(name) };
+            (!value.is_null()).then(|| {
+                unsafe { CStr::from_ptr(value.cast()) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        };
+        let gpu_name = gl_string(RENDERER);
+
+        tracing::info!(
+            display = ?gl_config.display().version_string(),
+            api = ?gl_config.api(),
+            context_profile,
+            color_buffer = ?gl_config.color_buffer_type(),
+            alpha_size = gl_config.alpha_size(),
+            depth_size = gl_config.depth_size(),
+            stencil_size = gl_config.stencil_size(),
+            num_samples = gl_config.num_samples(),
+            srgb_capable = gl_config.srgb_capable(),
+            float_pixels = gl_config.float_pixels(),
+            hardware_accelerated = gl_config.hardware_accelerated(),
+            supports_transparency = ?gl_config.supports_transparency(),
+            single_buffered = gl_surface.is_single_buffered(),
+            swap_interval_ok = swap_interval.is_ok(),
+            fboid = fb_info.fboid,
+            vendor = ?gl_string(VENDOR),
+            renderer = ?gpu_name,
+            version = ?gl_string(VERSION),
+            "OpenGL driver initialized"
+        );
 
         let num_samples = gl_config.num_samples() as usize;
         let stencil_size = gl_config.stencil_size() as usize;
