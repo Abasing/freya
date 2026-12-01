@@ -49,7 +49,9 @@ use ash::{
         Semaphore,
         SemaphoreCreateInfo,
         SharingMode,
+        SurfaceFormatKHR,
         SurfaceKHR,
+        SurfaceTransformFlagsKHR,
         SwapchainCreateInfoKHR,
         SwapchainKHR,
         api_version_major,
@@ -99,6 +101,11 @@ use crate::{
 
 /// Vulkan device extensions used by Skia.
 const DEVICE_EXTENSIONS: &[&CStr] = &[KHR_SWAPCHAIN_NAME];
+
+/// Name the failing Vulkan call in init errors, since a bare `VkResult` does not say which step failed.
+fn vk_step(step: &'static str) -> impl FnOnce(ash::vk::Result) -> Box<dyn std::error::Error> {
+    move |result| format!("{step} failed with {result:?} ({result})").into()
+}
 
 /// DRM device major and minor numbers.
 #[derive(Clone, Copy, Debug)]
@@ -191,26 +198,27 @@ impl VulkanInner {
         gpu_preference: GpuPreference,
         compositor_device: Option<DrmDevice>,
     ) -> Result<(Rc<Self>, SurfaceKHR), Box<dyn std::error::Error>> {
-        let entry = unsafe { Entry::load()? };
+        let entry = unsafe { Entry::load() }
+            .map_err(|error| format!("Loading the Vulkan library failed: {error}"))?;
 
         // Use the Vulkan loader's API version for Skia.
-        let api_version =
-            unsafe { entry.try_enumerate_instance_version() }?.unwrap_or(API_VERSION_1_0);
+        let api_version = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(vk_step("vkEnumerateInstanceVersion"))?
+            .unwrap_or(API_VERSION_1_0);
         if compositor_device.is_some() && api_version < ash::vk::API_VERSION_1_1 {
             return Err("Matching Wayland's GPU requires Vulkan 1.1".into());
         }
 
-        let instance_extensions = enumerate_required_extensions(window.display_handle()?.as_raw())?;
+        let instance_extensions = enumerate_required_extensions(window.display_handle()?.as_raw())
+            .map_err(vk_step("Querying required Vulkan surface extensions"))?;
         let instance = create_instance(&entry, instance_extensions, api_version)?;
         let surface_fns = InstanceSurfaceFns::new(&entry, &instance);
-        let surface = unsafe {
-            ash_window::create_surface(
-                &entry,
-                &instance,
-                window.display_handle()?.as_raw(),
-                window.window_handle()?.as_raw(),
-                None,
-            )?
+        let surface = match create_window_surface(&entry, &instance, window) {
+            Ok(surface) => surface,
+            Err(error) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(error);
+            }
         };
 
         let (physical_device, queue_family_index, gpu_name) = match pick_physical_device(
@@ -231,9 +239,18 @@ impl VulkanInner {
         };
 
         let (device, queue) =
-            create_logical_device(&instance, physical_device, queue_family_index)?;
+            match create_logical_device(&instance, physical_device, queue_family_index) {
+                Ok(device) => device,
+                Err(error) => {
+                    unsafe {
+                        surface_fns.destroy_surface(surface, None);
+                        instance.destroy_instance(None);
+                    }
+                    return Err(error);
+                }
+            };
 
-        let gr_context = create_gr_context(
+        let gr_context = match create_gr_context(
             &entry,
             &instance,
             physical_device,
@@ -243,7 +260,17 @@ impl VulkanInner {
             gpu_resource_cache_limit,
             instance_extensions,
             api_version,
-        )?;
+        ) {
+            Ok(gr_context) => gr_context,
+            Err(error) => {
+                unsafe {
+                    device.destroy_device(None);
+                    surface_fns.destroy_surface(surface, None);
+                    instance.destroy_instance(None);
+                }
+                return Err(error);
+            }
+        };
 
         let swapchain_fns = DeviceSwapchainFns::new(&instance, &device);
 
@@ -274,10 +301,10 @@ impl VulkanInner {
                 self.physical_device,
                 self.queue_family_index,
                 surface,
-            )?
+            )
         };
 
-        if !supported {
+        if !matches!(supported, Ok(true)) {
             unsafe { self.surface_fns.destroy_surface(surface, None) };
             return Err("the shared Vulkan device cannot present to this window".into());
         }
@@ -286,16 +313,25 @@ impl VulkanInner {
     }
 
     fn create_surface(&self, window: &Window) -> Result<SurfaceKHR, Box<dyn std::error::Error>> {
-        Ok(unsafe {
-            ash_window::create_surface(
-                &self.entry,
-                &self.instance,
-                window.display_handle()?.as_raw(),
-                window.window_handle()?.as_raw(),
-                None,
-            )?
-        })
+        create_window_surface(&self.entry, &self.instance, window)
     }
+}
+
+fn create_window_surface(
+    entry: &Entry,
+    instance: &Instance,
+    window: &Window,
+) -> Result<SurfaceKHR, Box<dyn std::error::Error>> {
+    unsafe {
+        ash_window::create_surface(
+            entry,
+            instance,
+            window.display_handle()?.as_raw(),
+            window.window_handle()?.as_raw(),
+            None,
+        )
+    }
+    .map_err(vk_step("Creating the Vulkan window surface"))
 }
 
 /// Graphics driver using Vulkan.
@@ -305,6 +341,7 @@ pub struct VulkanDriver {
     swapchain: SwapchainKHR,
     swapchain_images: Vec<Image>,
     swapchain_extent: Extent2D,
+    swapchain_format: Format,
     transparent: bool,
     wayland: bool,
     image_available_semaphore: Semaphore,
@@ -364,6 +401,7 @@ impl VulkanDriver {
             swapchain: SwapchainKHR::null(),
             swapchain_images: Vec::new(),
             swapchain_extent: Extent2D::default(),
+            swapchain_format: Format::UNDEFINED,
             transparent,
             wayland,
             image_available_semaphore: Semaphore::null(),
@@ -372,23 +410,22 @@ impl VulkanDriver {
             gpu_cache_purged: false,
         };
 
-        let (swapchain, swapchain_images, swapchain_extent) = create_swapchain(
+        driver.set_swapchain(create_swapchain(
             &driver.shared,
             surface,
             window.inner_size(),
             None,
             transparent,
             wayland,
-        )?;
-        driver.swapchain = swapchain;
-        driver.swapchain_images = swapchain_images;
-        driver.swapchain_extent = swapchain_extent;
+        )?);
 
         let (image_available_semaphore, in_flight_fence) =
             create_sync_objects(&driver.shared.device)?;
         driver.image_available_semaphore = image_available_semaphore;
         driver.in_flight_fence = in_flight_fence;
-        driver.ensure_render_finished_semaphores()?;
+        driver
+            .ensure_render_finished_semaphores()
+            .map_err(vk_step("vkCreateSemaphore"))?;
 
         Ok((driver, window))
     }
@@ -396,6 +433,13 @@ impl VulkanDriver {
     /// Return the GPU name.
     pub(crate) fn gpu_name(&self) -> &str {
         &self.shared.gpu_name
+    }
+
+    fn set_swapchain(&mut self, parts: SwapchainParts) {
+        self.swapchain = parts.swapchain;
+        self.swapchain_images = parts.images;
+        self.swapchain_extent = parts.extent;
+        self.swapchain_format = parts.format;
     }
 
     fn ensure_render_finished_semaphores(&mut self) -> Result<(), ash::vk::Result> {
@@ -418,7 +462,7 @@ impl VulkanDriver {
                 .map_err(Self::vulkan_to_driver_error)?;
         }
         let old_swapchain = self.swapchain;
-        let (swapchain, swapchain_images, swapchain_extent) = create_swapchain(
+        let parts = create_swapchain(
             &self.shared,
             self.surface,
             size,
@@ -430,9 +474,7 @@ impl VulkanDriver {
             tracing::error!("Failed to recreate Vulkan swapchain: {error}");
             DriverError::DeviceLost
         })?;
-        self.swapchain = swapchain;
-        self.swapchain_images = swapchain_images;
-        self.swapchain_extent = swapchain_extent;
+        self.set_swapchain(parts);
         unsafe {
             self.shared
                 .swapchain_fns
@@ -495,6 +537,11 @@ impl VulkanDriver {
         self.gpu_cache_purged = false;
 
         let image = self.swapchain_images[image_index as usize];
+        let (sk_format, color_type) = if self.swapchain_format == Format::R8G8B8A8_UNORM {
+            (vk::Format::R8G8B8A8_UNORM, ColorType::RGBA8888)
+        } else {
+            (vk::Format::B8G8R8A8_UNORM, ColorType::BGRA8888)
+        };
 
         let alloc = vk::Alloc::default();
         let sk_image_info = unsafe {
@@ -503,7 +550,7 @@ impl VulkanDriver {
                 alloc,
                 vk::ImageTiling::OPTIMAL,
                 vk::ImageLayout::UNDEFINED,
-                vk::Format::B8G8R8A8_UNORM,
+                sk_format,
                 1,
                 None,
                 None,
@@ -523,7 +570,7 @@ impl VulkanDriver {
             &mut self.shared.gr_context.borrow_mut(),
             &render_target,
             SurfaceOrigin::TopLeft,
-            ColorType::BGRA8888,
+            color_type,
         )
         .ok_or(DriverError::DeviceLost)?;
 
@@ -692,7 +739,7 @@ fn create_instance(
         .application_info(&app_info)
         .enabled_extension_names(extension_names);
 
-    Ok(unsafe { entry.create_instance(&create_info, None)? })
+    unsafe { entry.create_instance(&create_info, None) }.map_err(vk_step("vkCreateInstance"))
 }
 
 fn pick_physical_device(
@@ -703,7 +750,8 @@ fn pick_physical_device(
     compositor_device: Option<DrmDevice>,
 ) -> Result<(PhysicalDevice, u32, String), Box<dyn std::error::Error>> {
     let prefer_discrete = gpu_preference == GpuPreference::Discrete;
-    let devices = unsafe { instance.enumerate_physical_devices()? };
+    let devices = unsafe { instance.enumerate_physical_devices() }
+        .map_err(vk_step("vkEnumeratePhysicalDevices"))?;
     devices
         .into_iter()
         .filter_map(|physical_device| {
@@ -801,6 +849,11 @@ fn pick_physical_device(
             tracing::info!(
                 gpu = %gpu_name,
                 device_type = ?properties.device_type,
+                api_version = %format_api_version(properties.api_version),
+                driver_version = format_args!("{:#x}", properties.driver_version),
+                vendor_id = format_args!("{:#06x}", properties.vendor_id),
+                device_id = format_args!("{:#06x}", properties.device_id),
+                queue_family_index,
                 "Selected Vulkan GPU"
             );
             (physical_device, queue_family_index, gpu_name)
@@ -818,26 +871,112 @@ fn create_logical_device(
         .queue_family_index(queue_family_index)
         .queue_priorities(&queue_priorities);
 
-    let features = PhysicalDeviceFeatures::default().sample_rate_shading(true);
+    // Skia only uses sample rate shading when the device has it, so it is optional.
+    let supported_features = unsafe { instance.get_physical_device_features(physical_device) };
+    let has_optional_features = supported_features.sample_rate_shading != 0;
+    let features = PhysicalDeviceFeatures::default().sample_rate_shading(has_optional_features);
 
     let extensions = DEVICE_EXTENSIONS
         .iter()
         .map(|extension| extension.as_ptr())
         .collect::<Vec<_>>();
 
-    let create_info = DeviceCreateInfo::default()
-        .queue_create_infos(std::slice::from_ref(&queue_create_info))
-        .enabled_extension_names(&extensions)
-        .enabled_features(&features);
+    let create_device = |features: &PhysicalDeviceFeatures| {
+        let create_info = DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&queue_create_info))
+            .enabled_extension_names(&extensions)
+            .enabled_features(features);
+        unsafe { instance.create_device(physical_device, &create_info, None) }
+    };
 
-    let device = unsafe { instance.create_device(physical_device, &create_info, None)? };
+    let device = match create_device(&features) {
+        Ok(device) => device,
+        // Some drivers fail device creation on optional features they report as supported.
+        Err(error) if has_optional_features => {
+            tracing::warn!(
+                ?error,
+                "vkCreateDevice failed with optional features, retrying without them"
+            );
+            create_device(&PhysicalDeviceFeatures::default()).map_err(vk_step("vkCreateDevice"))?
+        }
+        Err(error) => return Err(vk_step("vkCreateDevice")(error)),
+    };
 
     let queue = unsafe { device.get_device_queue(queue_family_index, 0) };
 
     Ok((device, queue))
 }
 
-#[allow(clippy::type_complexity)]
+/// Swapchain handles and the parameters it was created with.
+struct SwapchainParts {
+    swapchain: SwapchainKHR,
+    images: Vec<Image>,
+    extent: Extent2D,
+    format: Format,
+}
+
+/// Swapchain formats Skia can render into, in order of preference.
+const SWAPCHAIN_FORMATS: &[Format] = &[Format::B8G8R8A8_UNORM, Format::R8G8B8A8_UNORM];
+
+fn pick_surface_format(
+    surface_formats: &[SurfaceFormatKHR],
+) -> Result<SurfaceFormatKHR, Box<dyn std::error::Error>> {
+    // A single UNDEFINED entry means the surface accepts any format.
+    if let [only] = surface_formats
+        && only.format == Format::UNDEFINED
+    {
+        return Ok(SurfaceFormatKHR {
+            format: Format::B8G8R8A8_UNORM,
+            color_space: ColorSpaceKHR::SRGB_NONLINEAR,
+        });
+    }
+
+    SWAPCHAIN_FORMATS
+        .iter()
+        .find_map(|wanted| {
+            surface_formats.iter().copied().find(|surface_format| {
+                surface_format.format == *wanted
+                    && surface_format.color_space == ColorSpaceKHR::SRGB_NONLINEAR
+            })
+        })
+        .ok_or_else(|| {
+            format!(
+                "No supported 8-bit sRGB Vulkan surface format, surface offers {surface_formats:?}"
+            )
+            .into()
+        })
+}
+
+fn pick_composite_alpha(
+    supported: CompositeAlphaFlagsKHR,
+    transparent: bool,
+) -> Result<CompositeAlphaFlagsKHR, Box<dyn std::error::Error>> {
+    let candidates: &[CompositeAlphaFlagsKHR] = if transparent {
+        &[
+            CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+            CompositeAlphaFlagsKHR::INHERIT,
+        ]
+    } else {
+        &[
+            CompositeAlphaFlagsKHR::OPAQUE,
+            CompositeAlphaFlagsKHR::INHERIT,
+            CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+            CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        ]
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|mode| supported.contains(*mode))
+        .ok_or_else(|| {
+            format!(
+                "Vulkan surface supports no usable composite alpha mode (transparent: {transparent}, supported: {supported:?})"
+            )
+            .into()
+        })
+}
+
 fn create_swapchain(
     shared: &VulkanInner,
     surface: SurfaceKHR,
@@ -845,32 +984,29 @@ fn create_swapchain(
     old_swapchain: Option<SwapchainKHR>,
     transparent: bool,
     wayland: bool,
-) -> Result<(SwapchainKHR, Vec<Image>, Extent2D), Box<dyn std::error::Error>> {
+) -> Result<SwapchainParts, Box<dyn std::error::Error>> {
     let surface_caps = unsafe {
         shared
             .surface_fns
-            .get_physical_device_surface_capabilities(shared.physical_device, surface)?
-    };
+            .get_physical_device_surface_capabilities(shared.physical_device, surface)
+    }
+    .map_err(vk_step("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"))?;
 
     let surface_formats = unsafe {
         shared
             .surface_fns
-            .get_physical_device_surface_formats(shared.physical_device, surface)?
-    };
-
-    let format = surface_formats
-        .iter()
-        .find(|f| {
-            f.format == Format::B8G8R8A8_UNORM && f.color_space == ColorSpaceKHR::SRGB_NONLINEAR
-        })
-        .ok_or("No suitable Vulkan surface format found")?;
+            .get_physical_device_surface_formats(shared.physical_device, surface)
+    }
+    .map_err(vk_step("vkGetPhysicalDeviceSurfaceFormatsKHR"))?;
+    let format = pick_surface_format(&surface_formats)?;
 
     // Use MAILBOX on Wayland when available.
     let present_modes = unsafe {
         shared
             .surface_fns
-            .get_physical_device_surface_present_modes(shared.physical_device, surface)?
-    };
+            .get_physical_device_surface_present_modes(shared.physical_device, surface)
+    }
+    .map_err(vk_step("vkGetPhysicalDeviceSurfacePresentModesKHR"))?;
     let present_mode = if wayland && present_modes.contains(&PresentModeKHR::MAILBOX) {
         PresentModeKHR::MAILBOX
     } else {
@@ -891,6 +1027,14 @@ fn create_swapchain(
     } else {
         surface_caps.current_extent
     };
+    if extent.width == 0 || extent.height == 0 {
+        return Err(format!(
+            "Vulkan surface has a zero-sized extent {}x{}, the window may be minimized",
+            extent.width, extent.height
+        )
+        .into());
+    }
+
     // Use three images for MAILBOX.
     let wanted_image_count = if present_mode == PresentModeKHR::MAILBOX {
         3
@@ -902,23 +1046,32 @@ fn create_swapchain(
         image_count = image_count.min(surface_caps.max_image_count);
     }
 
-    // Select a supported transparency mode.
-    let composite_alpha = if transparent {
-        if surface_caps
-            .supported_composite_alpha
-            .contains(CompositeAlphaFlagsKHR::PRE_MULTIPLIED)
-        {
-            CompositeAlphaFlagsKHR::PRE_MULTIPLIED
-        } else if surface_caps
-            .supported_composite_alpha
-            .contains(CompositeAlphaFlagsKHR::POST_MULTIPLIED)
-        {
-            CompositeAlphaFlagsKHR::POST_MULTIPLIED
-        } else {
-            return Err("Vulkan surface does not support transparent composite alpha".into());
-        }
+    let composite_alpha =
+        pick_composite_alpha(surface_caps.supported_composite_alpha, transparent)?;
+
+    if !surface_caps
+        .supported_usage_flags
+        .contains(ImageUsageFlags::COLOR_ATTACHMENT)
+    {
+        return Err(format!(
+            "Vulkan surface images cannot be color attachments, supported usage: {:?}",
+            surface_caps.supported_usage_flags
+        )
+        .into());
+    }
+    let image_usage = surface_caps.supported_usage_flags
+        & (ImageUsageFlags::COLOR_ATTACHMENT
+            | ImageUsageFlags::SAMPLED
+            | ImageUsageFlags::TRANSFER_SRC
+            | ImageUsageFlags::TRANSFER_DST);
+
+    let pre_transform = if surface_caps
+        .supported_transforms
+        .contains(surface_caps.current_transform)
+    {
+        surface_caps.current_transform
     } else {
-        CompositeAlphaFlagsKHR::OPAQUE
+        SurfaceTransformFlagsKHR::IDENTITY
     };
 
     let create_info = SwapchainCreateInfoKHR::default()
@@ -928,15 +1081,9 @@ fn create_swapchain(
         .image_color_space(format.color_space)
         .image_extent(extent)
         .image_array_layers(1)
-        .image_usage(
-            ImageUsageFlags::COLOR_ATTACHMENT
-                | ImageUsageFlags::SAMPLED
-                | ImageUsageFlags::TRANSFER_SRC
-                | ImageUsageFlags::TRANSFER_DST,
-        )
+        .image_usage(image_usage)
         .image_sharing_mode(SharingMode::EXCLUSIVE)
-        .queue_family_indices(std::slice::from_ref(&shared.queue_family_index))
-        .pre_transform(surface_caps.current_transform)
+        .pre_transform(pre_transform)
         .composite_alpha(composite_alpha)
         .present_mode(present_mode)
         .clipped(true)
@@ -949,14 +1096,30 @@ fn create_swapchain(
         min_image_count = surface_caps.min_image_count,
         max_image_count = surface_caps.max_image_count,
         ?extent,
+        ?format,
+        ?image_usage,
         ?composite_alpha,
+        supported_composite_alpha = ?surface_caps.supported_composite_alpha,
+        ?pre_transform,
         "Creating Vulkan swapchain"
     );
 
-    let swapchain = unsafe { shared.swapchain_fns.create_swapchain(&create_info, None)? };
-    let images = unsafe { shared.swapchain_fns.get_swapchain_images(swapchain)? };
+    let swapchain = unsafe { shared.swapchain_fns.create_swapchain(&create_info, None) }
+        .map_err(vk_step("vkCreateSwapchainKHR"))?;
+    let images = match unsafe { shared.swapchain_fns.get_swapchain_images(swapchain) } {
+        Ok(images) => images,
+        Err(error) => {
+            unsafe { shared.swapchain_fns.destroy_swapchain(swapchain, None) };
+            return Err(vk_step("vkGetSwapchainImagesKHR")(error));
+        }
+    };
 
-    Ok((swapchain, images, extent))
+    Ok(SwapchainParts {
+        swapchain,
+        images,
+        extent,
+        format: format.format,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1028,12 +1191,28 @@ fn create_gr_context(
     Ok(gr_context)
 }
 
+fn format_api_version(version: u32) -> String {
+    format!(
+        "{}.{}.{}",
+        api_version_major(version),
+        api_version_minor(version),
+        api_version_patch(version)
+    )
+}
+
 fn create_sync_objects(device: &Device) -> Result<(Semaphore, Fence), Box<dyn std::error::Error>> {
     let semaphore_info = SemaphoreCreateInfo::default();
     let fence_info = FenceCreateInfo::default().flags(FenceCreateFlags::SIGNALED);
 
-    let image_available_semaphore = unsafe { device.create_semaphore(&semaphore_info, None)? };
-    let in_flight_fence = unsafe { device.create_fence(&fence_info, None)? };
+    let image_available_semaphore = unsafe { device.create_semaphore(&semaphore_info, None) }
+        .map_err(vk_step("vkCreateSemaphore"))?;
+    let in_flight_fence = match unsafe { device.create_fence(&fence_info, None) } {
+        Ok(fence) => fence,
+        Err(error) => {
+            unsafe { device.destroy_semaphore(image_available_semaphore, None) };
+            return Err(vk_step("vkCreateFence")(error));
+        }
+    };
 
     Ok((image_available_semaphore, in_flight_fence))
 }
