@@ -110,6 +110,37 @@ fn vk_step(step: &'static str) -> impl FnOnce(ash::vk::Result) -> Box<dyn std::e
     move |result| format!("{step} failed with {result:?} ({result})").into()
 }
 
+/// Run `f` with the Vulkan loader's implicit layers turned off, except AMD's GPU switching layer.
+///
+/// Overlay and capture tools (Steam, Epic Online Services, Medal, OBS) register implicit layers
+/// that load into every Vulkan app, whether or not the tool is running. The variables are restored
+/// afterwards so processes launched later, like the game, keep their layers.
+#[cfg(target_os = "windows")]
+pub(super) fn with_implicit_layers_disabled<T>(f: impl FnOnce() -> T) -> T {
+    const VARS: [(&str, &str); 2] = [
+        ("VK_LOADER_LAYERS_DISABLE", "~implicit~"),
+        (
+            "VK_LOADER_LAYERS_ALLOW",
+            "VK_LAYER_AMD_switchable_graphics*",
+        ),
+    ];
+
+    let previous = VARS.map(|(name, _)| std::env::var_os(name));
+    // SAFETY: the Win32 environment block is locked by the OS, and this runs on the event loop
+    // thread before any other thread reads these loader variables.
+    for (name, value) in VARS {
+        unsafe { std::env::set_var(name, value) };
+    }
+    let result = f();
+    for ((name, _), value) in VARS.iter().zip(previous) {
+        match value {
+            Some(value) => unsafe { std::env::set_var(name, value) },
+            None => unsafe { std::env::remove_var(name) },
+        }
+    }
+    result
+}
+
 /// DRM device major and minor numbers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DrmDevice(pub u32, pub u32);
@@ -351,6 +382,7 @@ pub struct VulkanDriver {
     render_finished_semaphores: Vec<Semaphore>,
     in_flight_fence: Fence,
     gpu_cache_purged: bool,
+    frames: u64,
 }
 
 impl Drop for VulkanDriver {
@@ -411,26 +443,46 @@ impl VulkanDriver {
             render_finished_semaphores: Vec::new(),
             in_flight_fence: Fence::null(),
             gpu_cache_purged: false,
+            frames: 0,
         };
 
-        let parts = create_swapchain(
-            &driver.shared,
-            surface,
-            window.inner_size(),
-            None,
-            transparent,
-            wayland,
-        )
-        .inspect_err(|_| {
-            tracing::warn!(
-                visible = ?window.is_visible(),
-                maximized = window.is_maximized(),
-                decorated = window.is_decorated(),
-                inner_size = ?window.inner_size(),
-                scale_factor = window.scale_factor(),
-                "Vulkan swapchain window state"
-            );
-        })?;
+        let create = |window: &Window| {
+            create_swapchain(
+                &driver.shared,
+                surface,
+                window.inner_size(),
+                None,
+                transparent,
+                wayland,
+            )
+        };
+        let parts = match create(&window) {
+            Ok(parts) => parts,
+            Err(error) => {
+                super::probe::log_window_state(&window, "Vulkan swapchain creation failed");
+                #[cfg(target_os = "windows")]
+                super::probe::log_foreign_modules();
+                if window.is_visible() != Some(false) {
+                    return Err(error);
+                }
+                // Some Windows drivers refuse a swapchain for a window that was never shown.
+                tracing::warn!("Retrying the Vulkan swapchain with the window shown: {error}");
+                window.set_visible(true);
+                match create(&window) {
+                    Ok(parts) => {
+                        tracing::info!("Vulkan swapchain created once the window was shown");
+                        parts
+                    }
+                    Err(error) => {
+                        super::probe::log_window_state(
+                            &window,
+                            "Vulkan swapchain creation failed with the window shown",
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+        };
         driver.set_swapchain(parts);
 
         let (image_available_semaphore, in_flight_fence) =
@@ -596,6 +648,8 @@ impl VulkanDriver {
         }
 
         render(&mut surface);
+        self.frames += 1;
+        super::probe::sample_frame("Vulkan", self.frames, &mut surface, window);
 
         window.pre_present_notify();
 

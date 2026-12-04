@@ -78,6 +78,7 @@ pub struct OpenGLDriver {
     pub(crate) stencil_size: usize,
     pub(crate) surface: SkiaSurface,
     pub(crate) gpu_name: Option<String>,
+    frames: u64,
     #[cfg(target_os = "windows")]
     last_present: Option<Instant>,
 }
@@ -309,6 +310,7 @@ impl OpenGLDriver {
             fb_info,
             surface,
             gpu_name,
+            frames: 0,
             #[cfg(target_os = "windows")]
             last_present: None,
         };
@@ -322,6 +324,8 @@ impl OpenGLDriver {
         }
 
         render(&mut self.surface);
+        self.frames += 1;
+        super::probe::sample_frame("OpenGL", self.frames, &mut self.surface, window);
 
         window.pre_present_notify();
         self.gr_context.flush_submit_and_sync_cpu();

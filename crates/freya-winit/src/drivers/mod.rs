@@ -213,6 +213,11 @@
 mod gl;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 mod metal;
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows", target_os = "android"),
+    feature = "gpu"
+))]
+mod probe;
 mod software;
 mod surface;
 #[cfg(all(any(target_os = "linux", target_os = "windows"), feature = "gpu"))]
@@ -386,7 +391,31 @@ impl GraphicsDriver {
                         return (Self::Vulkan(driver), window);
                     }
                     Err(err) => {
-                        tracing::warn!("Vulkan initialization failed, falling back: {err}");
+                        tracing::warn!("Vulkan initialization failed: {err}");
+                        #[cfg(target_os = "windows")]
+                        match vulkan::with_implicit_layers_disabled(|| {
+                            vulkan::VulkanDriver::new(
+                                event_loop,
+                                window_attributes.clone(),
+                                gpu_resource_cache_limit,
+                                renderer.gpu_preference(),
+                                &mut graphics_context.vulkan,
+                            )
+                        }) {
+                            Ok((driver, window)) => {
+                                tracing::info!(
+                                    gpu = %driver.gpu_name(),
+                                    "Selected Vulkan renderer with implicit Vulkan layers disabled"
+                                );
+                                return (Self::Vulkan(driver), window);
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Vulkan initialization failed with implicit Vulkan layers disabled: {err}"
+                                );
+                            }
+                        }
+                        tracing::warn!("Falling back from Vulkan");
                     }
                 }
             }
