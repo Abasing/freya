@@ -35,6 +35,9 @@ use ash::{
         Format,
         Handle,
         Image,
+        ImageCreateFlags,
+        ImageTiling,
+        ImageType,
         ImageUsageFlags,
         InstanceCreateInfo,
         KHR_SWAPCHAIN_NAME,
@@ -410,14 +413,25 @@ impl VulkanDriver {
             gpu_cache_purged: false,
         };
 
-        driver.set_swapchain(create_swapchain(
+        let parts = create_swapchain(
             &driver.shared,
             surface,
             window.inner_size(),
             None,
             transparent,
             wayland,
-        )?);
+        )
+        .inspect_err(|_| {
+            tracing::warn!(
+                visible = ?window.is_visible(),
+                maximized = window.is_maximized(),
+                decorated = window.is_decorated(),
+                inner_size = ?window.inner_size(),
+                scale_factor = window.scale_factor(),
+                "Vulkan swapchain window state"
+            );
+        })?;
+        driver.set_swapchain(parts);
 
         let (image_available_semaphore, in_flight_fence) =
             create_sync_objects(&driver.shared.device)?;
@@ -915,6 +929,13 @@ struct SwapchainParts {
     format: Format,
 }
 
+/// Usage Skia requires to wrap a swapchain image as a render target.
+const SWAPCHAIN_IMAGE_USAGE: ImageUsageFlags = ImageUsageFlags::from_raw(
+    ImageUsageFlags::COLOR_ATTACHMENT.as_raw()
+        | ImageUsageFlags::TRANSFER_SRC.as_raw()
+        | ImageUsageFlags::TRANSFER_DST.as_raw(),
+);
+
 /// Swapchain formats Skia can render into, in order of preference.
 const SWAPCHAIN_FORMATS: &[Format] = &[Format::B8G8R8A8_UNORM, Format::R8G8B8A8_UNORM];
 
@@ -1049,21 +1070,39 @@ fn create_swapchain(
     let composite_alpha =
         pick_composite_alpha(surface_caps.supported_composite_alpha, transparent)?;
 
-    if !surface_caps
-        .supported_usage_flags
-        .contains(ImageUsageFlags::COLOR_ATTACHMENT)
-    {
+    let image_usage = SWAPCHAIN_IMAGE_USAGE;
+    if !surface_caps.supported_usage_flags.contains(image_usage) {
         return Err(format!(
-            "Vulkan surface images cannot be color attachments, supported usage: {:?}",
+            "Vulkan surface images do not support {image_usage:?}, supported usage: {:?}",
             surface_caps.supported_usage_flags
         )
         .into());
     }
-    let image_usage = surface_caps.supported_usage_flags
-        & (ImageUsageFlags::COLOR_ATTACHMENT
-            | ImageUsageFlags::SAMPLED
-            | ImageUsageFlags::TRANSFER_SRC
-            | ImageUsageFlags::TRANSFER_DST);
+    let image_limits = unsafe {
+        shared.instance.get_physical_device_image_format_properties(
+            shared.physical_device,
+            format.format,
+            ImageType::TYPE_2D,
+            ImageTiling::OPTIMAL,
+            image_usage,
+            ImageCreateFlags::empty(),
+        )
+    }
+    .map_err(|error| {
+        format!(
+            "Vulkan cannot create {:?} images with {image_usage:?}: {error:?}",
+            format.format
+        )
+    })?;
+    if extent.width > image_limits.max_extent.width
+        || extent.height > image_limits.max_extent.height
+    {
+        return Err(format!(
+            "Vulkan swapchain extent {}x{} exceeds the {:?} image limit {:?}",
+            extent.width, extent.height, format.format, image_limits.max_extent
+        )
+        .into());
+    }
 
     let pre_transform = if surface_caps
         .supported_transforms
@@ -1104,8 +1143,31 @@ fn create_swapchain(
         "Creating Vulkan swapchain"
     );
 
-    let swapchain = unsafe { shared.swapchain_fns.create_swapchain(&create_info, None) }
-        .map_err(vk_step("vkCreateSwapchainKHR"))?;
+    let swapchain = match unsafe { shared.swapchain_fns.create_swapchain(&create_info, None) } {
+        Ok(swapchain) => swapchain,
+        Err(error) => {
+            let layers = unsafe { shared.entry.enumerate_instance_layer_properties() }
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|layer| layer.layer_name_as_c_str().ok())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            tracing::warn!(
+                ?error,
+                current_extent = ?surface_caps.current_extent,
+                min_image_extent = ?surface_caps.min_image_extent,
+                max_image_extent = ?surface_caps.max_image_extent,
+                supported_usage = ?surface_caps.supported_usage_flags,
+                supported_transforms = ?surface_caps.supported_transforms,
+                current_transform = ?surface_caps.current_transform,
+                max_image_array_layers = surface_caps.max_image_array_layers,
+                ?surface_formats,
+                ?layers,
+                "Vulkan swapchain creation failed"
+            );
+            return Err(vk_step("vkCreateSwapchainKHR")(error));
+        }
+    };
     let images = match unsafe { shared.swapchain_fns.get_swapchain_images(swapchain) } {
         Ok(images) => images,
         Err(error) => {
