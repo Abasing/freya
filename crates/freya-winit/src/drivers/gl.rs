@@ -4,6 +4,7 @@ use std::{
     ffi::{
         CStr,
         CString,
+        c_void,
     },
     num::NonZeroU32,
 };
@@ -39,6 +40,7 @@ use glutin::{
         PossiblyCurrentContext,
     },
     display::{
+        Display,
         GetGlDisplay,
         GlDisplay,
     },
@@ -236,20 +238,22 @@ impl OpenGLDriver {
             tracing::warn!("Failed to enable OpenGL vsync: {error}");
         }
 
-        load_with(|s| {
-            gl_config
-                .display()
-                .get_proc_address(CString::new(s).unwrap().as_c_str())
-        });
+        let display = gl_config.display();
+        load_with(|name| proc_address(&display, name));
         let interface = Interface::new_load_with(|name| {
             if name == "eglGetCurrentDisplay" {
                 return std::ptr::null();
             }
-            gl_config
-                .display()
-                .get_proc_address(CString::new(name).unwrap().as_c_str())
+            proc_address(&display, name)
         })
         .ok_or("could not create OpenGL interface")?;
+        #[cfg(target_os = "windows")]
+        if let Display::Wgl(_) = display {
+            wgl::log_core_entry_points();
+        }
+
+        let mut initial_viewport = [0 as GLint; 4];
+        unsafe { GetIntegerv(VIEWPORT, initial_viewport.as_mut_ptr()) };
 
         let fb_info = {
             let mut fboid: GLint = 0;
@@ -293,6 +297,7 @@ impl OpenGLDriver {
             single_buffered = gl_surface.is_single_buffered(),
             swap_interval_ok = swap_interval.is_ok(),
             fboid = fb_info.fboid,
+            ?initial_viewport,
             pixel_format = ?gl_config.raw_config(),
             window_pixel_format = ?wgl_window_pixel_format(),
             vendor = ?gl_string(VENDOR),
@@ -391,31 +396,33 @@ impl OpenGLDriver {
 
     /// Clear the default framebuffer with plain GL and read one pixel back, bypassing Skia.
     fn raw_clear_test(&mut self) {
-        let (width, height) = (self.surface.width(), self.surface.height());
-        let mut pixel = [0xA5u8; 4];
-        let error = unsafe {
-            while GetError() != NO_ERROR {}
+        let (x, y) = (self.surface.width() / 2, self.surface.height() / 2);
+        let default_framebuffer = unsafe {
             BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid);
-            BindBuffer(PIXEL_PACK_BUFFER, 0);
-            Disable(SCISSOR_TEST);
-            ColorMask(TRUE, TRUE, TRUE, TRUE);
-            ClearColor(0.25, 0.5, 0.75, 1.0);
-            Clear(COLOR_BUFFER_BIT);
-            ReadPixels(
-                width / 2,
-                height / 2,
-                1,
-                1,
-                RGBA,
-                UNSIGNED_BYTE,
-                pixel.as_mut_ptr().cast(),
-            );
-            GetError()
+            clear_and_read(
+                x,
+                y,
+                |mask| Clear(mask),
+                |x, y, pixel| ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.cast()),
+            )
         };
+        #[cfg(target_os = "windows")]
+        let driver_entry_points = unsafe { wgl::driver_clear_and_read(x, y) };
+        #[cfg(not(target_os = "windows"))]
+        let driver_entry_points: Option<([u8; 4], GLenum)> = None;
+        let offscreen_framebuffer = unsafe { offscreen_clear_and_read() };
+        unsafe { BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid) };
+        #[cfg(target_os = "windows")]
+        let clip_box = wgl::current_clip_box();
+        #[cfg(not(target_os = "windows"))]
+        let clip_box: Option<(i32, [i32; 4])> = None;
+
         tracing::info!(
-            ?pixel,
             expected = ?[64u8, 128, 191, 255],
-            error = format!("{error:#06x}"),
+            default_framebuffer = ?pixel_result(default_framebuffer),
+            driver_entry_points = ?driver_entry_points.map(pixel_result),
+            offscreen_framebuffer = ?offscreen_framebuffer.map(pixel_result),
+            ?clip_box,
             "OpenGL raw clear test"
         );
         self.gr_context.reset(None);
@@ -488,6 +495,64 @@ impl OpenGLDriver {
     }
 }
 
+fn proc_address(display: &Display, name: &str) -> *const c_void {
+    let Ok(name) = CString::new(name) else {
+        return std::ptr::null();
+    };
+    #[cfg(target_os = "windows")]
+    if let Display::Wgl(_) = display {
+        return wgl::proc_address(display, &name);
+    }
+    display.get_proc_address(&name)
+}
+
+fn pixel_result((pixel, error): ([u8; 4], GLenum)) -> String {
+    format!("{pixel:?} error={error:#06x}")
+}
+
+unsafe fn clear_and_read(
+    x: GLint,
+    y: GLint,
+    clear: impl Fn(GLbitfield),
+    read: impl Fn(GLint, GLint, *mut u8),
+) -> ([u8; 4], GLenum) {
+    let mut pixel = [0xA5u8; 4];
+    unsafe {
+        while GetError() != NO_ERROR {}
+        BindBuffer(PIXEL_PACK_BUFFER, 0);
+        Disable(SCISSOR_TEST);
+        ColorMask(TRUE, TRUE, TRUE, TRUE);
+        ClearColor(0.25, 0.5, 0.75, 1.0);
+        clear(COLOR_BUFFER_BIT);
+        read(x, y, pixel.as_mut_ptr());
+        (pixel, GetError())
+    }
+}
+
+unsafe fn offscreen_clear_and_read() -> Option<([u8; 4], GLenum)> {
+    unsafe {
+        let (mut renderbuffer, mut framebuffer) = (0, 0);
+        GenRenderbuffers(1, &mut renderbuffer);
+        BindRenderbuffer(RENDERBUFFER, renderbuffer);
+        RenderbufferStorage(RENDERBUFFER, RGBA8, 1, 1);
+        GenFramebuffers(1, &mut framebuffer);
+        BindFramebuffer(FRAMEBUFFER, framebuffer);
+        FramebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, renderbuffer);
+        let result = (CheckFramebufferStatus(FRAMEBUFFER) == FRAMEBUFFER_COMPLETE).then(|| {
+            clear_and_read(
+                0,
+                0,
+                |mask| Clear(mask),
+                |x, y, pixel| ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.cast()),
+            )
+        });
+        BindFramebuffer(FRAMEBUFFER, 0);
+        DeleteFramebuffers(1, &framebuffer);
+        DeleteRenderbuffers(1, &renderbuffer);
+        result
+    }
+}
+
 /// Log the GL state that decides whether draws reach the window, draining pending GL errors.
 fn log_gl_state(frame: u64, stage: &'static str) {
     let get = |name: GLenum| {
@@ -539,27 +604,133 @@ fn wgl_window_pixel_format() -> Option<i32> {
 #[cfg(target_os = "windows")]
 mod wgl {
     use std::{
+        ffi::{
+            CStr,
+            c_void,
+        },
         mem,
         ptr,
     };
 
-    use glutin::config::{
-        AsRawConfig,
-        Config,
-        RawConfig,
+    use gl::types::{
+        GLbitfield,
+        GLenum,
+        GLint,
     };
-    use windows_sys::Win32::Graphics::{
-        Gdi::{
-            GetDC,
-            HDC,
-            ReleaseDC,
+    use glutin::{
+        config::{
+            AsRawConfig,
+            Config,
+            RawConfig,
         },
-        OpenGL::{
-            DescribePixelFormat,
-            PFD_SUPPORT_COMPOSITION,
-            PIXELFORMATDESCRIPTOR,
+        display::{
+            Display,
+            GlDisplay,
         },
     };
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Gdi::{
+                GetClipBox,
+                GetDC,
+                HDC,
+                ReleaseDC,
+            },
+            OpenGL::{
+                DescribePixelFormat,
+                PFD_SUPPORT_COMPOSITION,
+                PIXELFORMATDESCRIPTOR,
+                wglGetCurrentDC,
+                wglGetProcAddress,
+            },
+        },
+        System::LibraryLoader::{
+            GetModuleHandleA,
+            GetProcAddress,
+        },
+    };
+
+    const CORE_ENTRY_POINTS: [&CStr; 6] = [
+        c"glClear",
+        c"glReadPixels",
+        c"glGetIntegerv",
+        c"glDrawArrays",
+        c"glDrawElements",
+        c"glViewport",
+    ];
+
+    pub(super) fn proc_address(display: &Display, name: &CStr) -> *const c_void {
+        let export = opengl32_export(name);
+        if !export.is_null() {
+            return export;
+        }
+        let address = display.get_proc_address(name);
+        match address as isize {
+            1 | 2 | 3 | -1 => ptr::null(),
+            _ => address,
+        }
+    }
+
+    fn opengl32_export(name: &CStr) -> *const c_void {
+        let module = unsafe { GetModuleHandleA(c"opengl32.dll".as_ptr().cast()) };
+        if module.is_null() {
+            return ptr::null();
+        }
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            .map_or(ptr::null(), |address| address as *const c_void)
+    }
+
+    fn driver_address(name: &CStr) -> *const c_void {
+        unsafe { wglGetProcAddress(name.as_ptr().cast()) }
+            .map_or(ptr::null(), |address| address as *const c_void)
+    }
+
+    pub(super) fn log_core_entry_points() {
+        let overridden = CORE_ENTRY_POINTS
+            .iter()
+            .filter_map(|name| {
+                let driver = driver_address(name);
+                (!driver.is_null() && driver != opengl32_export(name))
+                    .then(|| format!("{}={:#x}", name.to_string_lossy(), driver as usize))
+            })
+            .collect::<Vec<_>>();
+        tracing::info!(?overridden, "WGL driver entry points for GL 1.1 functions");
+    }
+
+    pub(super) unsafe fn driver_clear_and_read(x: GLint, y: GLint) -> Option<([u8; 4], GLenum)> {
+        type ClearFn = unsafe extern "system" fn(GLbitfield);
+        type ReadPixelsFn =
+            unsafe extern "system" fn(GLint, GLint, i32, i32, GLenum, GLenum, *mut c_void);
+
+        let callable = |address: *const c_void| !matches!(address as isize, 0..=3 | -1);
+        let (clear, read) = (driver_address(c"glClear"), driver_address(c"glReadPixels"));
+        if !callable(clear) || !callable(read) {
+            return None;
+        }
+        let clear: ClearFn = unsafe { mem::transmute(clear) };
+        let read: ReadPixelsFn = unsafe { mem::transmute(read) };
+        Some(unsafe {
+            gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+            super::clear_and_read(
+                x,
+                y,
+                |mask| clear(mask),
+                |x, y, pixel| read(x, y, 1, 1, gl::RGBA, gl::UNSIGNED_BYTE, pixel.cast()),
+            )
+        })
+    }
+
+    pub(super) fn current_clip_box() -> Option<(i32, [i32; 4])> {
+        let hdc = unsafe { wglGetCurrentDC() };
+        if hdc.is_null() {
+            return None;
+        }
+        let mut rect: RECT = unsafe { mem::zeroed() };
+        let region = unsafe { GetClipBox(hdc, &mut rect) };
+        Some((region, [rect.left, rect.top, rect.right, rect.bottom]))
+    }
 
     pub(super) struct CompositionQuery {
         hdc: HDC,
