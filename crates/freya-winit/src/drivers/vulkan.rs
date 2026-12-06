@@ -307,7 +307,7 @@ pub struct VulkanDriver {
     swapchain_extent: Extent2D,
     transparent: bool,
     wayland: bool,
-    image_available_semaphore: Semaphore,
+    acquire_fence: Fence,
     render_finished_semaphores: Vec<Semaphore>,
     in_flight_fence: Fence,
     gpu_cache_purged: bool,
@@ -320,7 +320,7 @@ impl Drop for VulkanDriver {
         let device = &self.shared.device;
         unsafe {
             let _ = device.device_wait_idle();
-            device.destroy_semaphore(self.image_available_semaphore, None);
+            device.destroy_fence(self.acquire_fence, None);
             for semaphore in &self.render_finished_semaphores {
                 device.destroy_semaphore(*semaphore, None);
             }
@@ -366,7 +366,7 @@ impl VulkanDriver {
             swapchain_extent: Extent2D::default(),
             transparent,
             wayland,
-            image_available_semaphore: Semaphore::null(),
+            acquire_fence: Fence::null(),
             render_finished_semaphores: Vec::new(),
             in_flight_fence: Fence::null(),
             gpu_cache_purged: false,
@@ -384,9 +384,8 @@ impl VulkanDriver {
         driver.swapchain_images = swapchain_images;
         driver.swapchain_extent = swapchain_extent;
 
-        let (image_available_semaphore, in_flight_fence) =
-            create_sync_objects(&driver.shared.device)?;
-        driver.image_available_semaphore = image_available_semaphore;
+        let (acquire_fence, in_flight_fence) = create_sync_objects(&driver.shared.device)?;
+        driver.acquire_fence = acquire_fence;
         driver.in_flight_fence = in_flight_fence;
         driver.ensure_render_finished_semaphores()?;
 
@@ -463,8 +462,8 @@ impl VulkanDriver {
             self.shared.swapchain_fns.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
-                self.image_available_semaphore,
-                Fence::null(),
+                Semaphore::null(),
+                self.acquire_fence,
             )
         } {
             Ok(acquired) => acquired,
@@ -493,6 +492,17 @@ impl VulkanDriver {
         };
 
         self.gpu_cache_purged = false;
+
+        unsafe {
+            self.shared
+                .device
+                .wait_for_fences(&[self.acquire_fence], true, u64::MAX)
+                .map_err(Self::vulkan_to_driver_error)?;
+            self.shared
+                .device
+                .reset_fences(&[self.acquire_fence])
+                .map_err(Self::vulkan_to_driver_error)?;
+        }
 
         let image = self.swapchain_images[image_index as usize];
 
@@ -526,13 +536,6 @@ impl VulkanDriver {
             ColorType::BGRA8888,
         )
         .ok_or(DriverError::DeviceLost)?;
-
-        let image_available =
-            unsafe { backend_semaphores::make_vk(self.image_available_semaphore.as_raw() as _) };
-        if !surface.wait(&[image_available], false) {
-            tracing::error!("Skia cannot wait on the Vulkan image-available semaphore");
-            return Err(DriverError::DeviceLost);
-        }
 
         render(&mut surface);
 
@@ -595,8 +598,8 @@ impl VulkanDriver {
 
         drop(surface);
 
-        let present_suboptimal = match result {
-            Ok(present_suboptimal) => present_suboptimal,
+        match result {
+            Ok(_) => {}
             Err(ash::vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 tracing::warn!(?size, "Vulkan swapchain out of date on present");
                 self.recreate_swapchain(size)?;
@@ -612,13 +615,8 @@ impl VulkanDriver {
             Err(error) => return Err(Self::vulkan_to_driver_error(error)),
         };
 
-        if suboptimal || present_suboptimal {
-            tracing::debug!(
-                ?size,
-                acquire = suboptimal,
-                present = present_suboptimal,
-                "Vulkan swapchain suboptimal"
-            );
+        if suboptimal {
+            tracing::debug!(?size, "Vulkan swapchain suboptimal on acquire");
             self.recreate_swapchain(size)?;
         }
 
@@ -1029,12 +1027,14 @@ fn create_gr_context(
     Ok(gr_context)
 }
 
-fn create_sync_objects(device: &Device) -> Result<(Semaphore, Fence), Box<dyn std::error::Error>> {
-    let semaphore_info = SemaphoreCreateInfo::default();
-    let fence_info = FenceCreateInfo::default().flags(FenceCreateFlags::SIGNALED);
+fn create_sync_objects(device: &Device) -> Result<(Fence, Fence), Box<dyn std::error::Error>> {
+    let acquire_fence = unsafe { device.create_fence(&FenceCreateInfo::default(), None)? };
+    let in_flight_fence = unsafe {
+        device.create_fence(
+            &FenceCreateInfo::default().flags(FenceCreateFlags::SIGNALED),
+            None,
+        )?
+    };
 
-    let image_available_semaphore = unsafe { device.create_semaphore(&semaphore_info, None)? };
-    let in_flight_fence = unsafe { device.create_fence(&fence_info, None)? };
-
-    Ok((image_available_semaphore, in_flight_fence))
+    Ok((acquire_fence, in_flight_fence))
 }
