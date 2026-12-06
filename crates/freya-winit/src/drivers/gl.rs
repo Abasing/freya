@@ -25,6 +25,7 @@ use gl::{
 };
 use glutin::{
     config::{
+        AsRawConfig,
         ColorBufferType,
         Config,
         ConfigTemplateBuilder,
@@ -66,7 +67,11 @@ use winit::{
     },
 };
 
-use crate::drivers::surface::wrap_render_target;
+use crate::drivers::{
+    DriverError,
+    probe::SAMPLED_FRAMES,
+    surface::wrap_render_target,
+};
 
 /// Graphics driver using OpenGL.
 pub struct OpenGLDriver {
@@ -78,6 +83,7 @@ pub struct OpenGLDriver {
     pub(crate) stencil_size: usize,
     pub(crate) surface: SkiaSurface,
     pub(crate) gpu_name: Option<String>,
+    transparent: bool,
     frames: u64,
     #[cfg(target_os = "windows")]
     last_present: Option<Instant>,
@@ -119,7 +125,8 @@ impl OpenGLDriver {
                         Self::pick_config(configs, transparent)
                     })?;
                 let window = window.ok_or("OpenGL display builder returned no window")?;
-                let driver = Self::build(&gl_config, &window, gpu_resource_cache_limit)?;
+                let driver =
+                    Self::build(&gl_config, &window, gpu_resource_cache_limit, transparent)?;
 
                 Ok((driver, window))
             };
@@ -150,7 +157,7 @@ impl OpenGLDriver {
                     Self::pick_config(configs, transparent)
                 })?;
 
-            Self::build(&gl_config, window, gpu_resource_cache_limit)
+            Self::build(&gl_config, window, gpu_resource_cache_limit, transparent)
         };
 
         match build_with_preference(ApiPreference::FallbackEgl) {
@@ -166,8 +173,21 @@ impl OpenGLDriver {
         gl_config: &Config,
         window: &Window,
         gpu_resource_cache_limit: usize,
+        transparent: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let window_handle = window.window_handle()?.as_raw();
+
+        // glutin ignores SetPixelFormat failures, which leave the context without a usable
+        // default framebuffer.
+        #[cfg(target_os = "windows")]
+        if let Config::Wgl(wgl_config) = gl_config
+            && let Err(error) = unsafe { wgl_config.apply_on_native_window(&window_handle) }
+        {
+            tracing::warn!(
+                pixel_format = ?gl_config.raw_config(),
+                "Failed to set the WGL pixel format on the window: {error}"
+            );
+        }
 
         let context_attributes = [
             ContextAttributesBuilder::new()
@@ -273,6 +293,8 @@ impl OpenGLDriver {
             single_buffered = gl_surface.is_single_buffered(),
             swap_interval_ok = swap_interval.is_ok(),
             fboid = fb_info.fboid,
+            pixel_format = ?gl_config.raw_config(),
+            window_pixel_format = ?wgl_window_pixel_format(),
             vendor = ?gl_string(VENDOR),
             renderer = ?gpu_name,
             version = ?gl_string(VERSION),
@@ -310,6 +332,7 @@ impl OpenGLDriver {
             fb_info,
             surface,
             gpu_name,
+            transparent,
             frames: 0,
             #[cfg(target_os = "windows")]
             last_present: None,
@@ -318,23 +341,84 @@ impl OpenGLDriver {
         Ok(driver)
     }
 
-    pub fn present(&mut self, window: &Window, render: impl FnOnce(&mut SkiaSurface)) {
+    pub fn present(
+        &mut self,
+        window: &Window,
+        render: impl FnOnce(&mut SkiaSurface),
+    ) -> Result<(), DriverError> {
         if !self.gl_context.is_current() {
             self.gl_context.make_current(&self.gl_surface).unwrap();
         }
 
+        let frame = self.frames + 1;
+        let sampled = SAMPLED_FRAMES.contains(&frame);
+        if sampled {
+            log_gl_state(frame, "before render");
+        }
+        if frame == 1 {
+            self.raw_clear_test();
+        }
+
         render(&mut self.surface);
-        self.frames += 1;
-        super::probe::sample_frame("OpenGL", self.frames, &mut self.surface, window);
+        self.frames = frame;
+        let sample = super::probe::sample_frame("OpenGL", frame, &mut self.surface, window);
 
         window.pre_present_notify();
         self.gr_context.flush_submit_and_sync_cpu();
         if let Err(error) = self.gl_surface.swap_buffers(&self.gl_context) {
             tracing::error!("Failed to swap buffers: {:?}", error);
         }
+        if sampled {
+            log_gl_state(frame, "after swap");
+        }
 
         #[cfg(target_os = "windows")]
         crate::drivers::wait_for_display(window, &mut self.last_present);
+
+        // The background is cleared every frame, so an opaque window that reads back as
+        // all zeros means the driver dropped every draw to the default framebuffer.
+        if cfg!(target_os = "windows")
+            && frame >= 10
+            && !self.transparent
+            && sample.is_some_and(|sample| sample.nothing_drawn)
+        {
+            tracing::error!(frame, "OpenGL frames are not reaching the window");
+            return Err(DriverError::NothingDrawn);
+        }
+
+        Ok(())
+    }
+
+    /// Clear the default framebuffer with plain GL and read one pixel back, bypassing Skia.
+    fn raw_clear_test(&mut self) {
+        let (width, height) = (self.surface.width(), self.surface.height());
+        let mut pixel = [0xA5u8; 4];
+        let error = unsafe {
+            while GetError() != NO_ERROR {}
+            BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid);
+            BindBuffer(PIXEL_PACK_BUFFER, 0);
+            Disable(SCISSOR_TEST);
+            ColorMask(TRUE, TRUE, TRUE, TRUE);
+            ClearColor(0.25, 0.5, 0.75, 1.0);
+            Clear(COLOR_BUFFER_BIT);
+            ReadPixels(
+                width / 2,
+                height / 2,
+                1,
+                1,
+                RGBA,
+                UNSIGNED_BYTE,
+                pixel.as_mut_ptr().cast(),
+            );
+            GetError()
+        };
+        tracing::info!(
+            ?pixel,
+            expected = ?[64u8, 128, 191, 255],
+            error = format!("{error:#06x}"),
+            "OpenGL raw clear test"
+        );
+        self.gr_context.reset(None);
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
@@ -402,6 +486,54 @@ impl OpenGLDriver {
             })
             .expect("at least one OpenGL config")
     }
+}
+
+/// Log the GL state that decides whether draws reach the window, draining pending GL errors.
+fn log_gl_state(frame: u64, stage: &'static str) {
+    let get = |name: GLenum| {
+        let mut value: GLint = 0;
+        unsafe { GetIntegerv(name, &mut value) };
+        format!("{value:#x}")
+    };
+    let mut errors = Vec::new();
+    while errors.len() < 16 {
+        let error = unsafe { GetError() };
+        if error == NO_ERROR {
+            break;
+        }
+        errors.push(format!("{error:#06x}"));
+    }
+    let framebuffer_status = unsafe { CheckFramebufferStatus(FRAMEBUFFER) };
+
+    tracing::info!(
+        frame,
+        stage,
+        ?errors,
+        framebuffer_status = format!("{framebuffer_status:#06x}"),
+        draw_framebuffer = get(DRAW_FRAMEBUFFER_BINDING),
+        read_framebuffer = get(READ_FRAMEBUFFER_BINDING),
+        draw_buffer = get(DRAW_BUFFER),
+        read_buffer = get(READ_BUFFER),
+        window_pixel_format = ?wgl_window_pixel_format(),
+        "OpenGL state"
+    );
+}
+
+/// The pixel format of the device context the current WGL context draws to.
+#[cfg(target_os = "windows")]
+fn wgl_window_pixel_format() -> Option<i32> {
+    use windows_sys::Win32::Graphics::OpenGL::{
+        GetPixelFormat,
+        wglGetCurrentDC,
+    };
+
+    let hdc = unsafe { wglGetCurrentDC() };
+    (!hdc.is_null()).then(|| unsafe { GetPixelFormat(hdc) })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wgl_window_pixel_format() -> Option<i32> {
+    None
 }
 
 #[cfg(target_os = "windows")]

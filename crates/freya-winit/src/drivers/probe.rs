@@ -10,8 +10,16 @@ use freya_engine::prelude::{
 };
 use winit::window::Window;
 
-const SAMPLED_FRAMES: [u64; 3] = [1, 10, 120];
+pub(crate) const SAMPLED_FRAMES: [u64; 3] = [1, 10, 120];
 const SAMPLED_ROWS: i32 = 9;
+/// Fills the readback buffer so pixels the GPU never wrote are told apart from black.
+const UNTOUCHED: [u8; 4] = [0xA5; 4];
+
+pub(crate) struct FrameSample {
+    /// Every sampled pixel read back as 0,0,0,0 or was never written, so not even the
+    /// background clear reached the framebuffer.
+    pub(crate) nothing_drawn: bool,
+}
 
 /// Read a few rows of the frame back from the GPU and log how much of it is not black.
 pub(crate) fn sample_frame(
@@ -19,28 +27,37 @@ pub(crate) fn sample_frame(
     frame: u64,
     surface: &mut SkiaSurface,
     window: &Window,
-) {
+) -> Option<FrameSample> {
     if !SAMPLED_FRAMES.contains(&frame) {
-        return;
+        return None;
     }
     let (width, height) = (surface.width(), surface.height());
     if width <= 0 || height <= 0 {
-        return;
+        return None;
     }
 
     let info = ImageInfo::new((width, 1), ColorType::RGBA8888, AlphaType::Unpremul, None);
     let row_bytes = width as usize * 4;
     let mut row = vec![0u8; row_bytes];
     let (mut sampled, mut non_black, mut failed_rows) = (0u64, 0u64, 0u32);
+    let (mut untouched, mut transparent_black) = (0u64, 0u64);
     let mut sum = [0u64; 4];
     for index in 0..SAMPLED_ROWS {
         let y = height * (2 * index + 1) / (2 * SAMPLED_ROWS);
+        row.as_chunks_mut::<4>().0.fill(UNTOUCHED);
         if !surface.read_pixels(&info, &mut row, row_bytes, IPoint::new(0, y)) {
             failed_rows += 1;
             continue;
         }
         for pixel in row.as_chunks::<4>().0 {
             sampled += 1;
+            if *pixel == UNTOUCHED {
+                untouched += 1;
+                continue;
+            }
+            if *pixel == [0, 0, 0, 0] {
+                transparent_black += 1;
+            }
             if pixel[..3] != [0, 0, 0] {
                 non_black += 1;
             }
@@ -63,6 +80,8 @@ pub(crate) fn sample_frame(
         height,
         sampled,
         failed_rows,
+        untouched,
+        transparent_black,
         non_black_percent = format!("{non_black_percent:.1}"),
         ?mean_rgba,
         "Frame content sample"
@@ -73,6 +92,10 @@ pub(crate) fn sample_frame(
     if sampled > 0 && non_black == 0 && frame == SAMPLED_FRAMES[SAMPLED_FRAMES.len() - 1] {
         log_foreign_modules();
     }
+
+    Some(FrameSample {
+        nothing_drawn: sampled > 0 && untouched + transparent_black == sampled,
+    })
 }
 
 /// Log the window and monitor geometry, plus the Win32 styles and DWM state on Windows.

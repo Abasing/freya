@@ -288,6 +288,8 @@ fn wait_for_display(window: &Window, last_present: &mut Option<std::time::Instan
 pub enum DriverError {
     DeviceLost,
     OutOfMemory,
+    /// OpenGL presented frames but none of them reached the framebuffer.
+    NothingDrawn,
 }
 
 /// Shared Vulkan context.
@@ -461,20 +463,25 @@ impl GraphicsDriver {
         window: &Window,
         gpu_resource_cache_limit: usize,
         transparent: bool,
+        error: &DriverError,
     ) -> Self {
         #[cfg(all(
             any(target_os = "linux", target_os = "windows", target_os = "android"),
             feature = "gpu"
         ))]
-        match gl::OpenGLDriver::from_window(
-            event_loop,
-            window,
-            gpu_resource_cache_limit,
-            transparent,
-        ) {
-            Ok(driver) => return Self::OpenGl(driver),
-            Err(error) => {
-                tracing::warn!("OpenGL recovery failed, falling back to software: {error}");
+        if matches!(error, DriverError::NothingDrawn) {
+            tracing::warn!("OpenGL drew nothing, falling back to software");
+        } else {
+            match gl::OpenGLDriver::from_window(
+                event_loop,
+                window,
+                gpu_resource_cache_limit,
+                transparent,
+            ) {
+                Ok(driver) => return Self::OpenGl(driver),
+                Err(error) => {
+                    tracing::warn!("OpenGL recovery failed, falling back to software: {error}");
+                }
             }
         }
 
@@ -494,10 +501,7 @@ impl GraphicsDriver {
                 any(target_os = "linux", target_os = "windows", target_os = "android"),
                 feature = "gpu"
             ))]
-            Self::OpenGl(gl) => {
-                gl.present(window, render);
-                Ok(())
-            }
+            Self::OpenGl(gl) => gl.present(window, render),
             #[cfg(all(target_os = "macos", feature = "gpu"))]
             Self::Metal(mtl) => {
                 mtl.present(size, window, render);
