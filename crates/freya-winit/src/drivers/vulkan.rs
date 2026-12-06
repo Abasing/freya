@@ -613,7 +613,7 @@ impl VulkanDriver {
         };
 
         if suboptimal || present_suboptimal {
-            tracing::warn!(
+            tracing::debug!(
                 ?size,
                 acquire = suboptimal,
                 present = present_suboptimal,
@@ -943,7 +943,7 @@ fn create_swapchain(
         .clipped(true)
         .old_swapchain(old_swapchain.unwrap_or(SwapchainKHR::null()));
 
-    tracing::info!(
+    tracing::debug!(
         ?present_modes,
         ?present_mode,
         image_count,
