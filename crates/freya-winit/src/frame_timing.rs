@@ -76,6 +76,7 @@ struct Timing {
     last_frame_end: Option<Instant>,
     window_max_gap: Duration,
     slow_logs: u32,
+    programs: [u32; 3],
 }
 
 thread_local! {
@@ -100,6 +101,13 @@ pub(crate) fn end_frame(stages: DriverStages) {
     TIMING.with_borrow_mut(|timing| {
         let now = Instant::now();
         let mut frame = std::mem::take(&mut timing.current);
+        #[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "gpu"))]
+        let programs = crate::drivers::gl_program_cache::take_counts();
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64", feature = "gpu")))]
+        let programs = [0; 3];
+        for (total, count) in timing.programs.iter_mut().zip(programs) {
+            *total += count;
+        }
         frame.record = stages.record;
         frame.flush = stages.flush;
         frame.present = stages.present;
@@ -137,6 +145,9 @@ pub(crate) fn end_frame(stages: DriverStages) {
                     cache_bytes_after = stages.cache_bytes_after,
                     cache_count_before = stages.cache_count_before,
                     cache_count_after = stages.cache_count_after,
+                    program_hits = programs[0],
+                    program_misses = programs[1],
+                    program_stores = programs[2],
                     "Slow frame timing"
                 );
             }
@@ -171,6 +182,9 @@ pub(crate) fn end_frame(stages: DriverStages) {
             max_gap_ms = ms(timing.window_max_gap),
             readback = stages.readback,
             cache_bytes = stages.cache_bytes_after,
+            total_program_hits = timing.programs[0],
+            total_program_misses = timing.programs[1],
+            total_program_stores = timing.programs[2],
             "Frame timing summary"
         );
         timing.window_total = Stages::default();
