@@ -100,6 +100,9 @@ use crate::{
 /// Vulkan device extensions used by Skia.
 const DEVICE_EXTENSIONS: &[&CStr] = &[KHR_SWAPCHAIN_NAME];
 
+/// Bounds the swapchain acquire so a hidden or suspended window cannot block the event loop.
+const ACQUIRE_TIMEOUT_NS: u64 = 50_000_000;
+
 /// DRM device major and minor numbers.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DrmDevice(pub u32, pub u32);
@@ -458,15 +461,19 @@ impl VulkanDriver {
                 .map_err(Self::vulkan_to_driver_error)?;
         }
 
-        let (image_index, suboptimal) = match unsafe {
+        let (image_index, acquire_suboptimal) = match unsafe {
             self.shared.swapchain_fns.acquire_next_image(
                 self.swapchain,
-                u64::MAX,
+                ACQUIRE_TIMEOUT_NS,
                 Semaphore::null(),
                 self.acquire_fence,
             )
         } {
             Ok(acquired) => acquired,
+            Err(ash::vk::Result::TIMEOUT | ash::vk::Result::NOT_READY) => {
+                window.request_redraw();
+                return Ok(());
+            }
             Err(ash::vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 tracing::warn!(?size, "Vulkan swapchain out of date on acquire");
                 self.recreate_swapchain(size)?;
@@ -598,8 +605,8 @@ impl VulkanDriver {
 
         drop(surface);
 
-        match result {
-            Ok(_) => {}
+        let present_suboptimal = match result {
+            Ok(suboptimal) => suboptimal,
             Err(ash::vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 tracing::warn!(?size, "Vulkan swapchain out of date on present");
                 self.recreate_swapchain(size)?;
@@ -615,8 +622,8 @@ impl VulkanDriver {
             Err(error) => return Err(Self::vulkan_to_driver_error(error)),
         };
 
-        if suboptimal {
-            tracing::debug!(?size, "Vulkan swapchain suboptimal on acquire");
+        if acquire_suboptimal || present_suboptimal {
+            tracing::debug!(?size, "Vulkan swapchain suboptimal");
             self.recreate_swapchain(size)?;
         }
 
