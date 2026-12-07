@@ -30,7 +30,7 @@ use winit::{
 
 use crate::drivers::surface::wrap_software_pixels;
 
-struct DisplayHandleWrapper(RawDisplayHandle);
+pub(crate) struct DisplayHandleWrapper(pub(crate) RawDisplayHandle);
 
 impl HasDisplayHandle for DisplayHandleWrapper {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
@@ -39,7 +39,7 @@ impl HasDisplayHandle for DisplayHandleWrapper {
     }
 }
 
-struct WindowHandleWrapper(RawWindowHandle);
+pub(crate) struct WindowHandleWrapper(pub(crate) RawWindowHandle);
 
 impl HasWindowHandle for WindowHandleWrapper {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
