@@ -523,7 +523,14 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                 if let Some(app) = &mut self.windows.get_mut(&window_id) {
                     match action {
                         NativeWindowEventAction::PollRunner => {
-                            if app.poll_runner(&mut self.plugins, PluginHandle::new(&self.proxy)) {
+                            let update_started = std::time::Instant::now();
+                            let needs_redraw =
+                                app.poll_runner(&mut self.plugins, PluginHandle::new(&self.proxy));
+                            crate::frame_timing::add(
+                                crate::frame_timing::Stage::Update,
+                                update_started.elapsed(),
+                            );
+                            if needs_redraw {
                                 app.window.request_redraw();
                             }
                         }
@@ -708,12 +715,17 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                 WindowEvent::RedrawRequested => {
                     let scale_factor = app.effective_scale_factor();
                     hotpath::measure_block!("RedrawRequested", {
+                        let layout_started = std::time::Instant::now();
                         app.measure_layout(
                             &mut self.font_collection,
                             &self.font_manager,
                             &self.fallback_fonts,
                             &mut self.plugins,
                             PluginHandle::new(&self.proxy),
+                        );
+                        crate::frame_timing::add(
+                            crate::frame_timing::Stage::Layout,
+                            layout_started.elapsed(),
                         );
 
                         let resource_cache = app.driver.resource_cache_usage();
