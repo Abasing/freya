@@ -71,6 +71,8 @@ use winit::{
     },
 };
 
+#[cfg(target_os = "windows")]
+use crate::drivers::gl_readback::ReadbackPresenter;
 use crate::drivers::{
     DriverError,
     probe::SAMPLED_FRAMES,
@@ -96,6 +98,9 @@ pub struct OpenGLDriver {
     /// Replaces the glutin window surface when its default framebuffer drops every draw.
     #[cfg(target_os = "windows")]
     window_target: Option<wgl::WindowTarget>,
+    /// Presents through GDI when no window framebuffer takes draws.
+    #[cfg(target_os = "windows")]
+    readback: Option<ReadbackPresenter>,
 }
 
 impl Drop for OpenGLDriver {
@@ -106,6 +111,8 @@ impl Drop for OpenGLDriver {
             return;
         }
 
+        #[cfg(target_os = "windows")]
+        drop(self.readback.take());
         self.gr_context.release_resources_and_abandon();
     }
 }
@@ -356,6 +363,8 @@ impl OpenGLDriver {
             },
             #[cfg(target_os = "windows")]
             window_target: None,
+            #[cfg(target_os = "windows")]
+            readback: None,
         };
 
         Ok(driver)
@@ -375,9 +384,17 @@ impl OpenGLDriver {
         }
         if frame == 1 && !self.raw_clear_test() {
             #[cfg(target_os = "windows")]
-            self.find_live_window_target(window);
+            {
+                self.find_live_window_target(window);
+                if self.window_target.is_none() {
+                    self.probe_window_framebuffers(window);
+                    self.start_readback(window);
+                }
+            }
         }
 
+        #[cfg(target_os = "windows")]
+        let render_started = Instant::now();
         render(&mut self.surface);
         self.frames = frame;
         let sample = super::probe::sample_frame("OpenGL", frame, &mut self.surface, window);
@@ -386,6 +403,14 @@ impl OpenGLDriver {
         self.gr_context.flush_submit_and_sync_cpu();
         #[cfg(target_os = "windows")]
         let rendered_center = (frame == 10).then(|| self.center_pixel());
+        #[cfg(target_os = "windows")]
+        if let Some(readback) = &mut self.readback {
+            readback.present(render_started.elapsed());
+            self.gr_context.reset(None);
+        } else {
+            self.swap_buffers();
+        }
+        #[cfg(not(target_os = "windows"))]
         self.swap_buffers();
         if sampled {
             log_gl_state(frame, "after swap");
@@ -397,6 +422,7 @@ impl OpenGLDriver {
                 rendered_center = ?rendered_center,
                 screen_center = ?wgl::screen_center_pixel(window),
                 window_target = ?self.window_target.as_ref().map(|target| target.strategy),
+                readback = self.readback.is_some(),
                 "OpenGL presented pixel"
             );
         }
@@ -522,6 +548,67 @@ impl OpenGLDriver {
         );
     }
 
+    /// Log which other windows and pixel formats take draws to their default framebuffer.
+    #[cfg(target_os = "windows")]
+    fn probe_window_framebuffers(&mut self, window: &Window) {
+        let RawContext::Wgl(context) = self.gl_context.raw_context() else {
+            return;
+        };
+        let Some(pixel_format) = self.pixel_format else {
+            return;
+        };
+        let Ok(raw_window_handle::RawWindowHandle::Win32(handle)) =
+            window.window_handle().map(|handle| handle.as_raw())
+        else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as wgl::HWND;
+        let (formats, results) = wgl::probe_window_framebuffers(hwnd, context, pixel_format);
+
+        if let Err(error) = self.gl_context.make_current(&self.gl_surface) {
+            tracing::error!("Failed to make the OpenGL context current: {error}");
+        }
+        unsafe { BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid) };
+        self.gr_context.reset(None);
+
+        tracing::info!(?formats, ?results, "OpenGL window framebuffer probes");
+    }
+
+    /// Render offscreen and present through GDI from now on.
+    #[cfg(target_os = "windows")]
+    fn start_readback(&mut self, window: &Window) {
+        let size = window.inner_size();
+        let readback = ReadbackPresenter::new(window, size);
+        self.gr_context.reset(None);
+        let readback = match readback {
+            Ok(readback) => readback,
+            Err(error) => {
+                tracing::error!("Failed to set up OpenGL readback presenting: {error}");
+                return;
+            }
+        };
+
+        let fb_info = self.fb_info;
+        self.fb_info.fboid = readback.framebuffer();
+        self.readback = Some(readback);
+        match self.wrap_surface(size) {
+            Some(surface) => {
+                self.surface = surface;
+                tracing::warn!(
+                    width = size.width,
+                    height = size.height,
+                    "OpenGL window framebuffer is dead, presenting through readback and GDI"
+                );
+            }
+            None => {
+                tracing::error!("Failed to wrap the OpenGL readback framebuffer");
+                self.readback = None;
+                self.fb_info = fb_info;
+                self.gr_context.reset(None);
+            }
+        }
+    }
+
     /// Clear the default framebuffer with plain GL and read one pixel back, bypassing Skia.
     /// Returns whether the default framebuffer took the clear.
     fn raw_clear_test(&mut self) -> bool {
@@ -555,20 +642,21 @@ impl OpenGLDriver {
         if let Some(target) = &self.window_target {
             target.resize(size);
         }
+        #[cfg(target_os = "windows")]
+        if self.readback.is_some() {
+            self.make_current();
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(readback) = &mut self.readback {
+            if let Err(error) = readback.resize(size) {
+                tracing::error!("Failed to resize the readback framebuffer: {error}");
+            }
+            self.gr_context.reset(None);
+        }
 
-        let render_target = backend_render_targets::make_gl(
-            (size.width as i32, size.height as i32),
-            self.num_samples,
-            self.stencil_size,
-            self.fb_info,
-        );
-        let surface = wrap_render_target(
-            &mut self.gr_context,
-            &render_target,
-            SurfaceOrigin::BottomLeft,
-            ColorType::RGBA8888,
-        )
-        .expect("Could not create skia surface");
+        let surface = self
+            .wrap_surface(size)
+            .expect("Could not create skia surface");
 
         self.gl_surface.resize(
             &self.gl_context,
@@ -577,6 +665,30 @@ impl OpenGLDriver {
         );
 
         self.surface = surface;
+    }
+
+    fn wrap_surface(&mut self, size: PhysicalSize<u32>) -> Option<SkiaSurface> {
+        // The readback framebuffer is read top row first, so Skia draws it unflipped.
+        #[cfg(target_os = "windows")]
+        let (num_samples, origin) = match self.readback {
+            Some(_) => (0, SurfaceOrigin::TopLeft),
+            None => (self.num_samples, SurfaceOrigin::BottomLeft),
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (num_samples, origin) = (self.num_samples, SurfaceOrigin::BottomLeft);
+
+        let render_target = backend_render_targets::make_gl(
+            (size.width as i32, size.height as i32),
+            num_samples,
+            self.stencil_size,
+            self.fb_info,
+        );
+        wrap_render_target(
+            &mut self.gr_context,
+            &render_target,
+            origin,
+            ColorType::RGBA8888,
+        )
     }
 
     fn config_template(transparent: bool) -> ConfigTemplateBuilder {
@@ -787,6 +899,7 @@ mod wgl {
             WPARAM,
         },
         Graphics::{
+            Dwm::DwmFlush,
             Gdi::{
                 CLR_INVALID,
                 ClientToScreen,
@@ -795,13 +908,24 @@ mod wgl {
                 GetPixel,
                 HDC,
                 ReleaseDC,
+                UpdateWindow,
             },
             OpenGL::{
+                ChoosePixelFormat,
                 DescribePixelFormat,
+                HGLRC,
+                PFD_DOUBLEBUFFER,
+                PFD_DRAW_TO_WINDOW,
+                PFD_GENERIC_FORMAT,
+                PFD_MAIN_PLANE,
                 PFD_SUPPORT_COMPOSITION,
+                PFD_SUPPORT_OPENGL,
+                PFD_TYPE_RGBA,
                 PIXELFORMATDESCRIPTOR,
                 SetPixelFormat,
                 SwapBuffers,
+                wglCreateContext,
+                wglDeleteContext,
                 wglGetCurrentContext,
                 wglGetCurrentDC,
                 wglGetProcAddress,
@@ -820,18 +944,31 @@ mod wgl {
             CreateWindowExW,
             DefWindowProcW,
             DestroyWindow,
+            GWL_EXSTYLE,
+            GWL_STYLE,
             GetClientRect,
+            GetWindowLongW,
             HTTRANSPARENT,
             RegisterClassExW,
+            SW_SHOWNOACTIVATE,
             SWP_NOACTIVATE,
             SWP_NOMOVE,
             SWP_NOZORDER,
             SetWindowPos,
+            ShowWindow,
+            WINDOW_EX_STYLE,
+            WINDOW_STYLE,
             WM_NCHITTEST,
             WNDCLASSEXW,
             WS_CHILD,
             WS_CLIPSIBLINGS,
+            WS_EX_APPWINDOW,
+            WS_EX_NOACTIVATE,
             WS_EX_NOPARENTNOTIFY,
+            WS_EX_TOOLWINDOW,
+            WS_MAXIMIZE,
+            WS_MINIMIZE,
+            WS_POPUP,
             WS_VISIBLE,
         },
     };
@@ -963,6 +1100,22 @@ mod wgl {
     }
 
     fn create_child_window(parent: HWND, size: PhysicalSize<u32>) -> Result<HWND, String> {
+        create_window(
+            WS_EX_NOPARENTNOTIFY,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            (0, 0),
+            size,
+            parent,
+        )
+    }
+
+    fn create_window(
+        ex_style: WINDOW_EX_STYLE,
+        style: WINDOW_STYLE,
+        (x, y): (i32, i32),
+        size: PhysicalSize<u32>,
+        parent: HWND,
+    ) -> Result<HWND, String> {
         let class_name: Vec<u16> = "FreyaOpenGLSurface\0".encode_utf16().collect();
         let instance = unsafe { GetModuleHandleW(ptr::null()) };
         let class = WNDCLASSEXW {
@@ -978,12 +1131,12 @@ mod wgl {
 
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOPARENTNOTIFY,
+                ex_style,
                 class_name.as_ptr(),
                 ptr::null(),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0,
-                0,
+                style,
+                x,
+                y,
                 size.width as i32,
                 size.height as i32,
                 parent,
@@ -996,6 +1149,273 @@ mod wgl {
             return Err(format!("CreateWindowExW failed: {}", last_error()));
         }
         Ok(hwnd)
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ProbeWindow {
+        /// Small owned popup window.
+        TopLevelSmall,
+        /// Owned popup window covering the client area of the window.
+        TopLevelFull,
+        /// Small owned window with the styles of the window.
+        TopLevelWindowStyles,
+        /// Small child window.
+        ChildSmall,
+    }
+
+    struct OwnedWindow(HWND);
+
+    impl Drop for OwnedWindow {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    const PROBE_SIZE: PhysicalSize<u32> = PhysicalSize::new(256, 256);
+
+    fn create_probe_window(kind: ProbeWindow, parent: HWND) -> Result<OwnedWindow, String> {
+        let mut client: RECT = unsafe { mem::zeroed() };
+        unsafe { GetClientRect(parent, &mut client) };
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe { ClientToScreen(parent, &mut origin) };
+        let origin = (origin.x, origin.y);
+        let popup_ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+        let hwnd = match kind {
+            ProbeWindow::TopLevelSmall => {
+                create_window(popup_ex_style, WS_POPUP, origin, PROBE_SIZE, parent)
+            }
+            ProbeWindow::TopLevelFull => create_window(
+                popup_ex_style,
+                WS_POPUP,
+                origin,
+                PhysicalSize::new(
+                    (client.right - client.left).max(1) as u32,
+                    (client.bottom - client.top).max(1) as u32,
+                ),
+                parent,
+            ),
+            ProbeWindow::TopLevelWindowStyles => {
+                let style = unsafe { GetWindowLongW(parent, GWL_STYLE) } as WINDOW_STYLE;
+                let ex_style = unsafe { GetWindowLongW(parent, GWL_EXSTYLE) } as WINDOW_EX_STYLE;
+                create_window(
+                    (ex_style & !WS_EX_APPWINDOW) | WS_EX_NOACTIVATE,
+                    style & !(WS_VISIBLE | WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD),
+                    origin,
+                    PROBE_SIZE,
+                    parent,
+                )
+            }
+            ProbeWindow::ChildSmall => create_window(
+                WS_EX_NOPARENTNOTIFY,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                (0, 0),
+                PROBE_SIZE,
+                parent,
+            ),
+        }?;
+        if !matches!(kind, ProbeWindow::ChildSmall) {
+            unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        }
+        unsafe { UpdateWindow(hwnd) };
+        Ok(OwnedWindow(hwnd))
+    }
+
+    fn describe_pixel_format(hdc: HDC, pixel_format: i32) -> Option<PIXELFORMATDESCRIPTOR> {
+        let mut descriptor: PIXELFORMATDESCRIPTOR = unsafe { mem::zeroed() };
+        let described = unsafe {
+            DescribePixelFormat(
+                hdc,
+                pixel_format,
+                mem::size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+                &mut descriptor,
+            )
+        };
+        (described != 0).then_some(descriptor)
+    }
+
+    /// Pixel formats other drivers commonly end up with: the legacy `ChoosePixelFormat` pick
+    /// for a GLFW-like request, and the first accelerated double-buffered RGBA8 window format.
+    fn alternative_pixel_formats(hdc: HDC, current: i32) -> Vec<i32> {
+        let wanted = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+        let request = PIXELFORMATDESCRIPTOR {
+            nSize: mem::size_of::<PIXELFORMATDESCRIPTOR>() as u16,
+            nVersion: 1,
+            dwFlags: wanted,
+            iPixelType: PFD_TYPE_RGBA,
+            cColorBits: 32,
+            cAlphaBits: 8,
+            cDepthBits: 24,
+            cStencilBits: 8,
+            iLayerType: PFD_MAIN_PLANE as u8,
+            ..unsafe { mem::zeroed() }
+        };
+        let chosen = unsafe { ChoosePixelFormat(hdc, &request) };
+        let count = unsafe {
+            DescribePixelFormat(
+                hdc,
+                1,
+                mem::size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+                ptr::null_mut(),
+            )
+        };
+        let first_plain = (1..=count).find(|&index| {
+            describe_pixel_format(hdc, index).is_some_and(|descriptor| {
+                descriptor.dwFlags & wanted == wanted
+                    && descriptor.dwFlags & PFD_GENERIC_FORMAT == 0
+                    && descriptor.iPixelType == PFD_TYPE_RGBA
+                    && descriptor.cColorBits >= 24
+                    && descriptor.cRedBits == 8
+            })
+        });
+
+        let mut formats = Vec::new();
+        for format in [Some(chosen), first_plain].into_iter().flatten() {
+            if format > 0 && format != current && !formats.contains(&format) {
+                formats.push(format);
+            }
+        }
+        formats
+    }
+
+    fn format_summary(hdc: HDC, pixel_format: i32) -> String {
+        match describe_pixel_format(hdc, pixel_format) {
+            Some(descriptor) => format!(
+                "fmt{pixel_format} flags={:#x} color={} alpha={} depth={} stencil={} accum={} aux={}",
+                descriptor.dwFlags,
+                descriptor.cColorBits,
+                descriptor.cAlphaBits,
+                descriptor.cDepthBits,
+                descriptor.cStencilBits,
+                descriptor.cAccumBits,
+                descriptor.cAuxBuffers,
+            ),
+            None => format!("fmt{pixel_format} not describable: {}", last_error()),
+        }
+    }
+
+    /// Clear and read one pixel of a probe window's default framebuffer. Uses `shared` when
+    /// the window has its pixel format, otherwise a fresh legacy context.
+    fn probe_window(
+        window: &OwnedWindow,
+        pixel_format: i32,
+        shared: Option<*const c_void>,
+    ) -> Result<String, String> {
+        let hdc = unsafe { GetDC(window.0) };
+        if hdc.is_null() {
+            return Err(format!("GetDC failed: {}", last_error()));
+        }
+        let result = (|| {
+            let descriptor = describe_pixel_format(hdc, pixel_format)
+                .ok_or_else(|| format!("DescribePixelFormat failed: {}", last_error()))?;
+            if unsafe { SetPixelFormat(hdc, pixel_format, &descriptor) } == 0 {
+                return Err(format!("SetPixelFormat failed: {}", last_error()));
+            }
+            let context = match shared {
+                Some(context) => context as HGLRC,
+                None => {
+                    let context = unsafe { wglCreateContext(hdc) };
+                    if context.is_null() {
+                        return Err(format!("wglCreateContext failed: {}", last_error()));
+                    }
+                    context
+                }
+            };
+            let result = if unsafe { wglMakeCurrent(hdc, context) } == 0 {
+                Err(format!("wglMakeCurrent failed: {}", last_error()))
+            } else {
+                let mut client: RECT = unsafe { mem::zeroed() };
+                unsafe { GetClientRect(window.0, &mut client) };
+                let pixel = unsafe {
+                    legacy_clear_and_read(
+                        (client.right - client.left) / 2,
+                        (client.bottom - client.top) / 2,
+                    )
+                };
+                Ok(super::pixel_result(pixel))
+            };
+            unsafe {
+                wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
+                if shared.is_none() {
+                    wglDeleteContext(context);
+                }
+            }
+            result
+        })();
+        unsafe { ReleaseDC(window.0, hdc) };
+        result
+    }
+
+    /// Clear and read back with GL 1.1 calls only, which every context can dispatch.
+    unsafe fn legacy_clear_and_read(x: GLint, y: GLint) -> ([u8; 4], GLenum) {
+        let mut pixel = [0xA5u8; 4];
+        unsafe {
+            while gl::GetError() != gl::NO_ERROR {}
+            gl::Disable(gl::SCISSOR_TEST);
+            gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+            gl::ClearColor(0.25, 0.5, 0.75, 1.0);
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+            gl::ReadPixels(
+                x,
+                y,
+                1,
+                1,
+                gl::RGBA,
+                gl::UNSIGNED_BYTE,
+                pixel.as_mut_ptr().cast(),
+            );
+            (pixel, gl::GetError())
+        }
+    }
+
+    /// Clear and read the default framebuffer of fresh windows of several kinds and pixel
+    /// formats, to tell a dead window apart from a dead pixel format or a dead process.
+    /// Leaves no context current.
+    pub(super) fn probe_window_framebuffers(
+        parent: HWND,
+        context: *const c_void,
+        pixel_format: i32,
+    ) -> (Vec<String>, Vec<String>) {
+        let screen = unsafe { GetDC(ptr::null_mut()) };
+        let alternatives = alternative_pixel_formats(screen, pixel_format);
+        let formats = std::iter::once(pixel_format)
+            .chain(alternatives.iter().copied())
+            .map(|format| format_summary(screen, format))
+            .collect();
+        unsafe { ReleaseDC(ptr::null_mut(), screen) };
+
+        let mut probes = vec![
+            (ProbeWindow::TopLevelSmall, pixel_format),
+            (ProbeWindow::TopLevelFull, pixel_format),
+            (ProbeWindow::TopLevelWindowStyles, pixel_format),
+            (ProbeWindow::ChildSmall, pixel_format),
+        ];
+        for &format in &alternatives {
+            probes.push((ProbeWindow::TopLevelSmall, format));
+            probes.push((ProbeWindow::ChildSmall, format));
+        }
+        let windows = probes
+            .iter()
+            .map(|&(kind, _)| create_probe_window(kind, parent))
+            .collect::<Vec<_>>();
+        unsafe { DwmFlush() };
+
+        let results = probes
+            .iter()
+            .zip(&windows)
+            .map(|(&(kind, format), window)| {
+                let shared = (format == pixel_format).then_some(context);
+                let result = window
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|window| probe_window(window, format, shared));
+                match result {
+                    Ok(pixel) => format!("{kind:?} fmt{format}: {pixel}"),
+                    Err(error) => format!("{kind:?} fmt{format}: {error}"),
+                }
+            })
+            .collect();
+        (formats, results)
     }
 
     /// The color DWM shows at the center of the window's client area, read from the screen.
@@ -1089,7 +1509,7 @@ mod wgl {
         type ReadPixelsFn =
             unsafe extern "system" fn(GLint, GLint, i32, i32, GLenum, GLenum, *mut c_void);
 
-        let callable = |address: *const c_void| !matches!(address as isize, 0..=3 | -1);
+        let callable = |address: *const c_void| !matches!(address as isize, -1..=3);
         let (clear, read) = (driver_address(c"glClear"), driver_address(c"glReadPixels"));
         if !callable(clear) || !callable(read) {
             return None;
