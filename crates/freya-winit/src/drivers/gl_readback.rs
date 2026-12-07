@@ -66,7 +66,8 @@ impl ReadbackPresenter {
     }
 
     pub(crate) fn is_supported() -> bool {
-        GenFramebuffers::is_loaded()
+        BindFramebuffer::is_loaded()
+            && GenFramebuffers::is_loaded()
             && GenRenderbuffers::is_loaded()
             && FramebufferRenderbuffer::is_loaded()
             && GenBuffers::is_loaded()
