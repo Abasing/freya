@@ -3229,6 +3229,7 @@ dependencies = [
  "freya-components",
  "freya-core",
  "freya-engine",
+ "freya-skia-bindings",
  "futures-channel",
  "futures-util",
  "gl",

@@ -356,6 +356,7 @@ pub struct LaunchConfig {
     pub(crate) exit_on_close: bool,
     pub(crate) event_loop: Option<winit::event_loop::EventLoop<crate::renderer::NativeEvent>>,
     pub(crate) gpu_resource_cache_limit: usize,
+    pub(crate) shader_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for LaunchConfig {
@@ -372,6 +373,7 @@ impl Default for LaunchConfig {
             exit_on_close: true,
             event_loop: None,
             gpu_resource_cache_limit: GpuResourceCacheLimit::default().bytes(),
+            shader_cache_dir: None,
         }
     }
 }
@@ -531,6 +533,14 @@ impl LaunchConfig {
         gpu_resource_cache_limit: impl Into<GpuResourceCacheLimit>,
     ) -> Self {
         self.gpu_resource_cache_limit = gpu_resource_cache_limit.into().bytes();
+        self
+    }
+
+    pub fn with_shader_cache_dir(
+        mut self,
+        shader_cache_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        self.shader_cache_dir = Some(shader_cache_dir.into());
         self
     }
 }

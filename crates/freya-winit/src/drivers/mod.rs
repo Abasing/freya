@@ -211,6 +211,8 @@
     feature = "gpu"
 ))]
 mod gl;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", feature = "gpu"))]
+pub(crate) mod gl_program_cache;
 #[cfg(all(target_os = "windows", feature = "gpu"))]
 mod gl_readback;
 #[cfg(all(target_os = "macos", feature = "gpu"))]

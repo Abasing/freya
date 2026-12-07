@@ -18,6 +18,7 @@ use freya_engine::prelude::{
     SurfaceOrigin,
     backend_render_targets,
     direct_contexts,
+    gpu::ContextOptions,
 };
 use gl::{
     types::*,
@@ -37,6 +38,7 @@ use glutin::{
         GlProfile,
         NotCurrentGlContext,
         PossiblyCurrentContext,
+        Version,
     },
     display::{
         GetGlDisplay,
@@ -184,6 +186,10 @@ impl OpenGLDriver {
         let context_attributes = [
             ContextAttributesBuilder::new()
                 .with_profile(GlProfile::Core)
+                .with_context_api(ContextApi::OpenGl(Some(Version::new(4, 6))))
+                .build(Some(window_handle)),
+            ContextAttributesBuilder::new()
+                .with_profile(GlProfile::Core)
                 .build(Some(window_handle)),
             ContextAttributesBuilder::new()
                 .with_profile(GlProfile::Compatibility)
@@ -262,7 +268,24 @@ impl OpenGLDriver {
         let num_samples = gl_config.num_samples() as usize;
         let stencil_size = gl_config.stencil_size() as usize;
 
-        let mut gr_context = direct_contexts::make_gl(interface, None)
+        #[allow(unused_mut)]
+        let mut context_options = ContextOptions::default();
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Some(dir) = crate::drivers::gl_program_cache::apply(&mut context_options) {
+            let version = unsafe { GetString(VERSION) };
+            let version = (!version.is_null())
+                .then(|| unsafe { CStr::from_ptr(version.cast()) }.to_string_lossy());
+            let mut binary_formats: GLint = 0;
+            unsafe { GetIntegerv(NUM_PROGRAM_BINARY_FORMATS, &mut binary_formats) };
+            tracing::info!(
+                dir = %dir.display(),
+                ?version,
+                binary_formats,
+                "OpenGL program cache"
+            );
+        }
+
+        let mut gr_context = direct_contexts::make_gl(interface, Some(&context_options))
             .ok_or("could not create OpenGL direct context")?;
 
         gr_context.set_resource_cache_limit(gpu_resource_cache_limit);
