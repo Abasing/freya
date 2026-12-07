@@ -33,11 +33,13 @@ use glutin::{
         GlConfig,
     },
     context::{
+        AsRawContext,
         ContextApi,
         ContextAttributesBuilder,
         GlProfile,
         NotCurrentGlContext,
         PossiblyCurrentContext,
+        RawContext,
     },
     display::{
         Display,
@@ -89,6 +91,11 @@ pub struct OpenGLDriver {
     frames: u64,
     #[cfg(target_os = "windows")]
     last_present: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    pixel_format: Option<i32>,
+    /// Replaces the glutin window surface when its default framebuffer drops every draw.
+    #[cfg(target_os = "windows")]
+    window_target: Option<wgl::WindowTarget>,
 }
 
 impl Drop for OpenGLDriver {
@@ -341,6 +348,14 @@ impl OpenGLDriver {
             frames: 0,
             #[cfg(target_os = "windows")]
             last_present: None,
+            #[cfg(target_os = "windows")]
+            pixel_format: match gl_config.raw_config() {
+                glutin::config::RawConfig::Wgl(index) => Some(index),
+                #[allow(unreachable_patterns)]
+                _ => None,
+            },
+            #[cfg(target_os = "windows")]
+            window_target: None,
         };
 
         Ok(driver)
@@ -351,17 +366,16 @@ impl OpenGLDriver {
         window: &Window,
         render: impl FnOnce(&mut SkiaSurface),
     ) -> Result<(), DriverError> {
-        if !self.gl_context.is_current() {
-            self.gl_context.make_current(&self.gl_surface).unwrap();
-        }
+        self.make_current();
 
         let frame = self.frames + 1;
         let sampled = SAMPLED_FRAMES.contains(&frame);
         if sampled {
             log_gl_state(frame, "before render");
         }
-        if frame == 1 {
-            self.raw_clear_test();
+        if frame == 1 && !self.raw_clear_test() {
+            #[cfg(target_os = "windows")]
+            self.find_live_window_target(window);
         }
 
         render(&mut self.surface);
@@ -370,11 +384,21 @@ impl OpenGLDriver {
 
         window.pre_present_notify();
         self.gr_context.flush_submit_and_sync_cpu();
-        if let Err(error) = self.gl_surface.swap_buffers(&self.gl_context) {
-            tracing::error!("Failed to swap buffers: {:?}", error);
-        }
+        #[cfg(target_os = "windows")]
+        let rendered_center = (frame == 10).then(|| self.center_pixel());
+        self.swap_buffers();
         if sampled {
             log_gl_state(frame, "after swap");
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(rendered_center) = rendered_center {
+            tracing::info!(
+                frame,
+                rendered_center = ?rendered_center,
+                screen_center = ?wgl::screen_center_pixel(window),
+                window_target = ?self.window_target.as_ref().map(|target| target.strategy),
+                "OpenGL presented pixel"
+            );
         }
 
         #[cfg(target_os = "windows")]
@@ -394,18 +418,115 @@ impl OpenGLDriver {
         Ok(())
     }
 
-    /// Clear the default framebuffer with plain GL and read one pixel back, bypassing Skia.
-    fn raw_clear_test(&mut self) {
+    fn make_current(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(target) = &self.window_target {
+            if let RawContext::Wgl(context) = self.gl_context.raw_context()
+                && !target.is_current(context)
+                && let Err(error) = target.make_current(context)
+            {
+                tracing::error!("Failed to make the OpenGL context current: {error}");
+            }
+            return;
+        }
+
+        if !self.gl_context.is_current() {
+            self.gl_context.make_current(&self.gl_surface).unwrap();
+        }
+    }
+
+    fn swap_buffers(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(target) = &self.window_target {
+            if let Err(error) = target.swap_buffers() {
+                tracing::error!("Failed to swap buffers: {error}");
+            }
+            return;
+        }
+
+        if let Err(error) = self.gl_surface.swap_buffers(&self.gl_context) {
+            tracing::error!("Failed to swap buffers: {:?}", error);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn center_pixel(&mut self) -> [u8; 4] {
         let (x, y) = (self.surface.width() / 2, self.surface.height() / 2);
-        let default_framebuffer = unsafe {
-            BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid);
-            clear_and_read(
-                x,
-                y,
-                |mask| Clear(mask),
-                |x, y, pixel| ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.cast()),
-            )
+        let mut pixel = [0xA5u8; 4];
+        unsafe {
+            BindFramebuffer(READ_FRAMEBUFFER, self.fb_info.fboid);
+            ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.as_mut_ptr().cast());
+        }
+        self.gr_context.reset(None);
+        pixel
+    }
+
+    /// Try other ways of drawing to the window when the glutin window surface drops every draw,
+    /// keeping the first one whose default framebuffer takes a clear.
+    #[cfg(target_os = "windows")]
+    fn find_live_window_target(&mut self, window: &Window) {
+        let RawContext::Wgl(context) = self.gl_context.raw_context() else {
+            return;
         };
+        let Some(pixel_format) = self.pixel_format else {
+            return;
+        };
+        let Ok(raw_window_handle::RawWindowHandle::Win32(handle)) =
+            window.window_handle().map(|handle| handle.as_raw())
+        else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as wgl::HWND;
+        let size = window.inner_size();
+        let (x, y) = (self.surface.width() / 2, self.surface.height() / 2);
+
+        let mut results = Vec::new();
+        for strategy in wgl::Strategy::ALL {
+            let target = match wgl::WindowTarget::new(strategy, hwnd, pixel_format, size) {
+                Ok(target) => target,
+                Err(error) => {
+                    results.push(format!("{strategy:?}: {error}"));
+                    continue;
+                }
+            };
+            if let Err(error) = target.make_current(context) {
+                results.push(format!("{strategy:?}: make current failed: {error}"));
+                continue;
+            }
+            let result = unsafe { default_clear_and_read(x, y, 0) };
+            results.push(format!("{strategy:?}: {}", pixel_result(result)));
+            if is_expected(result) {
+                self.window_target = Some(target);
+                break;
+            }
+            let _ = self.gl_context.make_current(&self.gl_surface);
+        }
+
+        if self.window_target.is_none() {
+            let _ = self.gl_context.make_current(&self.gl_surface);
+        } else if let Err(error) = self
+            .gl_surface
+            .set_swap_interval(&self.gl_context, SwapInterval::Wait(NonZeroU32::MIN))
+        {
+            tracing::warn!("Failed to enable OpenGL vsync: {error}");
+        }
+        unsafe { BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid) };
+        self.gr_context.reset(None);
+
+        tracing::info!(
+            chosen = ?self.window_target.as_ref().map(|target| target.strategy),
+            ?results,
+            window_visible = window.is_visible(),
+            vulkan_modules = ?wgl::loaded_vulkan_modules(),
+            "OpenGL window framebuffer strategies"
+        );
+    }
+
+    /// Clear the default framebuffer with plain GL and read one pixel back, bypassing Skia.
+    /// Returns whether the default framebuffer took the clear.
+    fn raw_clear_test(&mut self) -> bool {
+        let (x, y) = (self.surface.width() / 2, self.surface.height() / 2);
+        let default_framebuffer = unsafe { default_clear_and_read(x, y, self.fb_info.fboid) };
         #[cfg(target_os = "windows")]
         let driver_entry_points = unsafe { wgl::driver_clear_and_read(x, y) };
         #[cfg(not(target_os = "windows"))]
@@ -418,7 +539,7 @@ impl OpenGLDriver {
         let clip_box: Option<(i32, [i32; 4])> = None;
 
         tracing::info!(
-            expected = ?[64u8, 128, 191, 255],
+            expected = ?CLEAR_COLOR,
             default_framebuffer = ?pixel_result(default_framebuffer),
             driver_entry_points = ?driver_entry_points.map(pixel_result),
             offscreen_framebuffer = ?offscreen_framebuffer.map(pixel_result),
@@ -426,9 +547,15 @@ impl OpenGLDriver {
             "OpenGL raw clear test"
         );
         self.gr_context.reset(None);
+        is_expected(default_framebuffer)
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        #[cfg(target_os = "windows")]
+        if let Some(target) = &self.window_target {
+            target.resize(size);
+        }
+
         let render_target = backend_render_targets::make_gl(
             (size.width as i32, size.height as i32),
             self.num_samples,
@@ -504,6 +631,28 @@ fn proc_address(display: &Display, name: &str) -> *const c_void {
         return wgl::proc_address(display, &name);
     }
     display.get_proc_address(&name)
+}
+
+const CLEAR_COLOR: [u8; 4] = [64, 128, 191, 255];
+
+fn is_expected((pixel, error): ([u8; 4], GLenum)) -> bool {
+    error == NO_ERROR
+        && pixel
+            .iter()
+            .zip(CLEAR_COLOR)
+            .all(|(channel, expected)| channel.abs_diff(expected) <= 2)
+}
+
+unsafe fn default_clear_and_read(x: GLint, y: GLint, fboid: GLuint) -> ([u8; 4], GLenum) {
+    unsafe {
+        BindFramebuffer(FRAMEBUFFER, fboid);
+        clear_and_read(
+            x,
+            y,
+            |mask| Clear(mask),
+            |x, y, pixel| ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.cast()),
+        )
+    }
 }
 
 fn pixel_result((pixel, error): ([u8; 4], GLenum)) -> String {
@@ -628,12 +777,22 @@ mod wgl {
             GlDisplay,
         },
     };
+    pub(super) use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::{
-        Foundation::RECT,
+        Foundation::{
+            LPARAM,
+            LRESULT,
+            POINT,
+            RECT,
+            WPARAM,
+        },
         Graphics::{
             Gdi::{
+                CLR_INVALID,
+                ClientToScreen,
                 GetClipBox,
                 GetDC,
+                GetPixel,
                 HDC,
                 ReleaseDC,
             },
@@ -641,15 +800,242 @@ mod wgl {
                 DescribePixelFormat,
                 PFD_SUPPORT_COMPOSITION,
                 PIXELFORMATDESCRIPTOR,
+                SetPixelFormat,
+                SwapBuffers,
+                wglGetCurrentContext,
                 wglGetCurrentDC,
                 wglGetProcAddress,
+                wglMakeCurrent,
             },
         },
         System::LibraryLoader::{
             GetModuleHandleA,
+            GetModuleHandleW,
             GetProcAddress,
         },
+        UI::WindowsAndMessaging::{
+            CS_HREDRAW,
+            CS_OWNDC,
+            CS_VREDRAW,
+            CreateWindowExW,
+            DefWindowProcW,
+            DestroyWindow,
+            GetClientRect,
+            HTTRANSPARENT,
+            RegisterClassExW,
+            SWP_NOACTIVATE,
+            SWP_NOMOVE,
+            SWP_NOZORDER,
+            SetWindowPos,
+            WM_NCHITTEST,
+            WNDCLASSEXW,
+            WS_CHILD,
+            WS_CLIPSIBLINGS,
+            WS_EX_NOPARENTNOTIFY,
+            WS_VISIBLE,
+        },
     };
+    use winit::dpi::PhysicalSize;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Strategy {
+        /// Rebind the context to a fresh DC of the same window.
+        FreshDc,
+        /// Draw to a child window of a CS_OWNDC class covering the client area.
+        OwnDcChild,
+    }
+
+    impl Strategy {
+        pub(super) const ALL: [Self; 2] = [Self::FreshDc, Self::OwnDcChild];
+    }
+
+    pub(super) struct WindowTarget {
+        pub(super) strategy: Strategy,
+        hwnd: HWND,
+        hdc: HDC,
+        child: bool,
+    }
+
+    impl WindowTarget {
+        pub(super) fn new(
+            strategy: Strategy,
+            parent: HWND,
+            pixel_format: i32,
+            size: PhysicalSize<u32>,
+        ) -> Result<Self, String> {
+            let (hwnd, child) = match strategy {
+                Strategy::FreshDc => (parent, false),
+                Strategy::OwnDcChild => (create_child_window(parent, size)?, true),
+            };
+            let hdc = unsafe { GetDC(hwnd) };
+            let target = Self {
+                strategy,
+                hwnd,
+                hdc,
+                child,
+            };
+            if hdc.is_null() {
+                return Err(format!("GetDC failed: {}", last_error()));
+            }
+            if child {
+                let mut descriptor: PIXELFORMATDESCRIPTOR = unsafe { mem::zeroed() };
+                unsafe {
+                    DescribePixelFormat(
+                        hdc,
+                        pixel_format,
+                        mem::size_of::<PIXELFORMATDESCRIPTOR>() as u32,
+                        &mut descriptor,
+                    )
+                };
+                if unsafe { SetPixelFormat(hdc, pixel_format, &descriptor) } == 0 {
+                    return Err(format!("SetPixelFormat failed: {}", last_error()));
+                }
+            }
+            Ok(target)
+        }
+
+        pub(super) fn is_current(&self, context: *const c_void) -> bool {
+            unsafe { ptr::eq(wglGetCurrentContext(), context) && wglGetCurrentDC() == self.hdc }
+        }
+
+        pub(super) fn make_current(&self, context: *const c_void) -> Result<(), String> {
+            if unsafe { wglMakeCurrent(self.hdc, context as _) } == 0 {
+                return Err(last_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn swap_buffers(&self) -> Result<(), String> {
+            if unsafe { SwapBuffers(self.hdc) } == 0 {
+                return Err(last_error());
+            }
+            Ok(())
+        }
+
+        pub(super) fn resize(&self, size: PhysicalSize<u32>) {
+            if self.child {
+                unsafe {
+                    SetWindowPos(
+                        self.hwnd,
+                        ptr::null_mut(),
+                        0,
+                        0,
+                        size.width as i32,
+                        size.height as i32,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+        }
+    }
+
+    impl Drop for WindowTarget {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hdc.is_null() {
+                    if wglGetCurrentDC() == self.hdc {
+                        wglMakeCurrent(ptr::null_mut(), ptr::null_mut());
+                    }
+                    ReleaseDC(self.hwnd, self.hdc);
+                }
+                if self.child {
+                    DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+
+    fn last_error() -> String {
+        std::io::Error::last_os_error().to_string()
+    }
+
+    unsafe extern "system" fn child_window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // Let the parent winit window receive all mouse input.
+        if msg == WM_NCHITTEST {
+            return HTTRANSPARENT as LRESULT;
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn create_child_window(parent: HWND, size: PhysicalSize<u32>) -> Result<HWND, String> {
+        let class_name: Vec<u16> = "FreyaOpenGLSurface\0".encode_utf16().collect();
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        let class = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_OWNDC | CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(child_window_proc),
+            hInstance: instance,
+            lpszClassName: class_name.as_ptr(),
+            ..unsafe { mem::zeroed() }
+        };
+        // Fails harmlessly when the class is already registered.
+        unsafe { RegisterClassExW(&class) };
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                class_name.as_ptr(),
+                ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                0,
+                0,
+                size.width as i32,
+                size.height as i32,
+                parent,
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(format!("CreateWindowExW failed: {}", last_error()));
+        }
+        Ok(hwnd)
+    }
+
+    /// The color DWM shows at the center of the window's client area, read from the screen.
+    pub(super) fn screen_center_pixel(window: &winit::window::Window) -> Option<[u8; 3]> {
+        use raw_window_handle::{
+            HasWindowHandle,
+            RawWindowHandle,
+        };
+
+        let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let hwnd = handle.hwnd.get() as HWND;
+        let mut rect: RECT = unsafe { mem::zeroed() };
+        if unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        let mut point = POINT {
+            x: (rect.right - rect.left) / 2,
+            y: (rect.bottom - rect.top) / 2,
+        };
+        unsafe { ClientToScreen(hwnd, &mut point) };
+        let screen = unsafe { GetDC(ptr::null_mut()) };
+        if screen.is_null() {
+            return None;
+        }
+        let color = unsafe { GetPixel(screen, point.x, point.y) };
+        unsafe { ReleaseDC(ptr::null_mut(), screen) };
+        (color != CLR_INVALID).then_some([color as u8, (color >> 8) as u8, (color >> 16) as u8])
+    }
+
+    pub(super) fn loaded_vulkan_modules() -> Vec<&'static str> {
+        ["vulkan-1.dll", "amdvlk64.dll"]
+            .into_iter()
+            .filter(|name| {
+                let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
+            })
+            .collect()
+    }
 
     const CORE_ENTRY_POINTS: [&CStr; 6] = [
         c"glClear",
