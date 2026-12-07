@@ -65,6 +65,22 @@ impl ReadbackPresenter {
         Ok(presenter)
     }
 
+    pub(crate) fn is_supported() -> bool {
+        GenFramebuffers::is_loaded()
+            && GenRenderbuffers::is_loaded()
+            && FramebufferRenderbuffer::is_loaded()
+            && GenBuffers::is_loaded()
+            && MapBufferRange::is_loaded()
+            && UnmapBuffer::is_loaded()
+    }
+
+    pub(crate) fn abandon(&mut self) {
+        self.framebuffer = 0;
+        self.color = 0;
+        self.depth_stencil = 0;
+        self.pack_buffer = 0;
+    }
+
     pub(crate) fn framebuffer(&self) -> GLuint {
         self.framebuffer
     }
@@ -183,6 +199,9 @@ impl ReadbackPresenter {
 
 impl Drop for ReadbackPresenter {
     fn drop(&mut self) {
+        if self.framebuffer == 0 {
+            return;
+        }
         unsafe {
             DeleteBuffers(1, &self.pack_buffer);
             DeleteFramebuffers(1, &self.framebuffer);

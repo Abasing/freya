@@ -93,6 +93,10 @@ impl Drop for OpenGLDriver {
     fn drop(&mut self) {
         if !self.gl_context.is_current() && self.gl_context.make_current(&self.gl_surface).is_err()
         {
+            #[cfg(target_os = "windows")]
+            if let Some(readback) = &mut self.readback {
+                readback.abandon();
+            }
             self.gr_context.abandon();
             return;
         }
@@ -383,6 +387,12 @@ impl OpenGLDriver {
 
     #[cfg(target_os = "windows")]
     fn start_readback(&mut self, window: &dyn Window) {
+        if !ReadbackPresenter::is_supported() {
+            tracing::error!(
+                "OpenGL window framebuffer drops every draw and readback is unsupported"
+            );
+            return;
+        }
         let size = window.surface_size();
         let readback = ReadbackPresenter::new(window, size);
         self.gr_context.reset(None);
