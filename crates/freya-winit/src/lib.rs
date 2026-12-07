@@ -27,6 +27,7 @@ mod clipboard;
 pub mod config;
 mod drivers;
 pub mod extensions;
+mod frame_timing;
 pub mod integration;
 pub mod plugins;
 pub mod renderer;

@@ -310,10 +310,14 @@ impl OpenGLDriver {
             }
         }
 
+        let cache_before = self.gr_context.resource_cache_usage();
+        let record_started = std::time::Instant::now();
         render(&mut self.surface);
+        let flush_started = std::time::Instant::now();
 
         window.pre_present_notify();
         self.gr_context.flush_submit_and_sync_cpu();
+        let present_started = std::time::Instant::now();
         #[cfg(target_os = "windows")]
         if let Some(readback) = &mut self.readback {
             readback.present();
@@ -323,9 +327,27 @@ impl OpenGLDriver {
         }
         #[cfg(not(target_os = "windows"))]
         self.swap_buffers();
+        let wait_started = std::time::Instant::now();
 
         #[cfg(target_os = "windows")]
         crate::drivers::wait_for_display(window, &mut self.last_present);
+
+        let cache_after = self.gr_context.resource_cache_usage();
+        #[cfg(target_os = "windows")]
+        let readback = self.readback.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let readback = false;
+        crate::frame_timing::end_frame(crate::frame_timing::DriverStages {
+            record: flush_started - record_started,
+            flush: present_started - flush_started,
+            present: wait_started - present_started,
+            wait: wait_started.elapsed(),
+            readback,
+            cache_bytes_before: cache_before.resource_bytes,
+            cache_bytes_after: cache_after.resource_bytes,
+            cache_count_before: cache_before.resource_count,
+            cache_count_after: cache_after.resource_count,
+        });
     }
 
     fn swap_buffers(&self) {
