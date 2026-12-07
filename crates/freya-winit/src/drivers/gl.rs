@@ -23,6 +23,8 @@ use gl::{
     types::*,
     *,
 };
+#[cfg(target_os = "windows")]
+use glutin::display::Display;
 use glutin::{
     config::{
         Config,
@@ -65,6 +67,8 @@ use winit::{
     },
 };
 
+#[cfg(target_os = "windows")]
+use crate::drivers::gl_readback::ReadbackPresenter;
 use crate::drivers::surface::wrap_render_target;
 
 /// Graphics driver using OpenGL.
@@ -79,6 +83,10 @@ pub struct OpenGLDriver {
     pub(crate) gpu_name: Option<String>,
     #[cfg(target_os = "windows")]
     last_present: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    framebuffer_checked: bool,
+    #[cfg(target_os = "windows")]
+    readback: Option<ReadbackPresenter>,
 }
 
 impl Drop for OpenGLDriver {
@@ -89,6 +97,8 @@ impl Drop for OpenGLDriver {
             return;
         }
 
+        #[cfg(target_os = "windows")]
+        drop(self.readback.take());
         self.gr_context.release_resources_and_abandon();
     }
 }
@@ -278,6 +288,10 @@ impl OpenGLDriver {
             gpu_name,
             #[cfg(target_os = "windows")]
             last_present: None,
+            #[cfg(target_os = "windows")]
+            framebuffer_checked: !matches!(gl_config.display(), Display::Wgl(_)),
+            #[cfg(target_os = "windows")]
+            readback: None,
         };
 
         Ok(driver)
@@ -288,32 +302,134 @@ impl OpenGLDriver {
             self.gl_context.make_current(&self.gl_surface).unwrap();
         }
 
+        #[cfg(target_os = "windows")]
+        if !self.framebuffer_checked && window.is_visible() != Some(false) {
+            self.framebuffer_checked = true;
+            if !self.default_framebuffer_takes_draws() {
+                self.start_readback(window);
+            }
+        }
+
         render(&mut self.surface);
 
         window.pre_present_notify();
         self.gr_context.flush_submit_and_sync_cpu();
-        if let Err(error) = self.gl_surface.swap_buffers(&self.gl_context) {
-            tracing::error!("Failed to swap buffers: {:?}", error);
+        #[cfg(target_os = "windows")]
+        if let Some(readback) = &mut self.readback {
+            readback.present();
+            self.gr_context.reset(None);
+        } else {
+            self.swap_buffers();
         }
+        #[cfg(not(target_os = "windows"))]
+        self.swap_buffers();
 
         #[cfg(target_os = "windows")]
         crate::drivers::wait_for_display(window, &mut self.last_present);
     }
 
-    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+    fn swap_buffers(&self) {
+        if let Err(error) = self.gl_surface.swap_buffers(&self.gl_context) {
+            tracing::error!("Failed to swap buffers: {:?}", error);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn default_framebuffer_takes_draws(&mut self) -> bool {
+        const EXPECTED: [u8; 4] = [64, 128, 191, 255];
+        let (x, y) = (self.surface.width() / 2, self.surface.height() / 2);
+        let mut pixel = [0u8; 4];
+        let error = unsafe {
+            while GetError() != NO_ERROR {}
+            BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid);
+            BindBuffer(PIXEL_PACK_BUFFER, 0);
+            Disable(SCISSOR_TEST);
+            Disable(DITHER);
+            ColorMask(TRUE, TRUE, TRUE, TRUE);
+            ClearColor(0.25, 0.5, 0.75, 1.0);
+            Clear(COLOR_BUFFER_BIT);
+            ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.as_mut_ptr().cast());
+            GetError()
+        };
+        self.gr_context.reset(None);
+
+        error != NO_ERROR
+            || pixel
+                .iter()
+                .zip(EXPECTED)
+                .all(|(channel, expected)| channel.abs_diff(expected) <= 4)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_readback(&mut self, window: &Window) {
+        let size = window.inner_size();
+        let readback = ReadbackPresenter::new(window, size);
+        self.gr_context.reset(None);
+        let readback = match readback {
+            Ok(readback) => readback,
+            Err(error) => {
+                tracing::error!("Failed to set up OpenGL readback presenting: {error}");
+                return;
+            }
+        };
+
+        let fb_info = self.fb_info;
+        self.fb_info.fboid = readback.framebuffer();
+        self.readback = Some(readback);
+        match self.wrap_surface(size) {
+            Some(surface) => {
+                self.surface = surface;
+                tracing::warn!(
+                    "OpenGL window framebuffer drops every draw, presenting through readback"
+                );
+            }
+            None => {
+                tracing::error!("Failed to wrap the OpenGL readback framebuffer");
+                self.readback = None;
+                self.fb_info = fb_info;
+                self.gr_context.reset(None);
+            }
+        }
+    }
+
+    fn wrap_surface(&mut self, size: PhysicalSize<u32>) -> Option<SkiaSurface> {
+        #[cfg(target_os = "windows")]
+        let (num_samples, origin) = match self.readback {
+            Some(_) => (0, SurfaceOrigin::TopLeft),
+            None => (self.num_samples, SurfaceOrigin::BottomLeft),
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (num_samples, origin) = (self.num_samples, SurfaceOrigin::BottomLeft);
+
         let render_target = backend_render_targets::make_gl(
             (size.width as i32, size.height as i32),
-            self.num_samples,
+            num_samples,
             self.stencil_size,
             self.fb_info,
         );
-        let surface = wrap_render_target(
+        wrap_render_target(
             &mut self.gr_context,
             &render_target,
-            SurfaceOrigin::BottomLeft,
+            origin,
             ColorType::RGBA8888,
         )
-        .expect("Could not create skia surface");
+    }
+
+    pub fn resize(&mut self, size: PhysicalSize<u32>) {
+        #[cfg(target_os = "windows")]
+        if let Some(readback) = &mut self.readback {
+            if !self.gl_context.is_current() {
+                let _ = self.gl_context.make_current(&self.gl_surface);
+            }
+            if let Err(error) = readback.resize(size) {
+                tracing::error!("Failed to resize the readback framebuffer: {error}");
+            }
+            self.gr_context.reset(None);
+        }
+
+        let surface = self
+            .wrap_surface(size)
+            .expect("Could not create skia surface");
 
         self.gl_surface.resize(
             &self.gl_context,

@@ -211,6 +211,8 @@
     feature = "gpu"
 ))]
 mod gl;
+#[cfg(all(target_os = "windows", feature = "gpu"))]
+mod gl_readback;
 #[cfg(all(target_os = "macos", feature = "gpu"))]
 mod metal;
 mod software;
