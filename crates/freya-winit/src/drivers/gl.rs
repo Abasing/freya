@@ -341,21 +341,44 @@ impl OpenGLDriver {
     #[cfg(target_os = "windows")]
     fn default_framebuffer_takes_draws(&mut self) -> bool {
         const EXPECTED: [u8; 4] = [64, 128, 191, 255];
+        // The drain below empties one error per call, but a wedged or lost WGL
+        // context can re-raise on every query, so it is bounded: an unbounded
+        // drain spins the render thread before the first present, which leaves
+        // a white window and an event loop too busy to process anything
+        // (observed on an Intel HD 4600).
+        const MAX_DRAINED_ERRORS: usize = 64;
         let (x, y) = (self.surface.width() / 2, self.surface.height() / 2);
         let mut pixel = [0u8; 4];
+        let mut wedged = true;
         let error = unsafe {
-            while GetError() != NO_ERROR {}
-            BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid);
-            BindBuffer(PIXEL_PACK_BUFFER, 0);
-            Disable(SCISSOR_TEST);
-            Disable(DITHER);
-            ColorMask(TRUE, TRUE, TRUE, TRUE);
-            ClearColor(0.25, 0.5, 0.75, 1.0);
-            Clear(COLOR_BUFFER_BIT);
-            ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.as_mut_ptr().cast());
-            GetError()
+            for _ in 0..MAX_DRAINED_ERRORS {
+                if GetError() == NO_ERROR {
+                    wedged = false;
+                    break;
+                }
+            }
+            if wedged {
+                NO_ERROR
+            } else {
+                BindFramebuffer(FRAMEBUFFER, self.fb_info.fboid);
+                BindBuffer(PIXEL_PACK_BUFFER, 0);
+                Disable(SCISSOR_TEST);
+                Disable(DITHER);
+                ColorMask(TRUE, TRUE, TRUE, TRUE);
+                ClearColor(0.25, 0.5, 0.75, 1.0);
+                Clear(COLOR_BUFFER_BIT);
+                ReadPixels(x, y, 1, 1, RGBA, UNSIGNED_BYTE, pixel.as_mut_ptr().cast());
+                GetError()
+            }
         };
         self.gr_context.reset(None);
+
+        if wedged {
+            tracing::warn!(
+                "the OpenGL context kept raising errors before the framebuffer probe, presenting through readback"
+            );
+            return false;
+        }
 
         error != NO_ERROR
             || pixel
