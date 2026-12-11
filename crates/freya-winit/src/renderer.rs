@@ -557,6 +557,7 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                         }
                         NativeWindowEventAction::User(user_event) => match user_event {
                             UserEvent::RequestRedraw => {
+                                tracing::info!("DIAG: RequestRedraw user event received");
                                 app.window.request_redraw();
                             }
                             UserEvent::FocusAccessibilityNode(strategy) => {
@@ -870,6 +871,7 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                     });
                 }
                 WindowEvent::Resized(size) => {
+                    tracing::info!(?size, "DIAG: WindowEvent::Resized");
                     if let Err(error) = app.driver.resize(size) {
                         tracing::warn!(
                             "Graphics driver lost while resizing ({error:?}), rebuilding on the same window"

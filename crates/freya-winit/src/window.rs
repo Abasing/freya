@@ -376,6 +376,13 @@ impl AppWindow {
             "DIAG: window.set_visible(true) done"
         );
 
+        // The first frame must not depend on the app changing reactive state after the
+        // initial mount: on Windows nothing paints until a redraw is explicitly requested
+        // (macOS and Linux deliver an initial paint from the OS instead), so a boot whose
+        // first poll produces no mutations would leave the window shown but never painted.
+        window.request_redraw();
+        tracing::info!("DIAG: initial request_redraw sent after set_visible");
+
         struct TreeHandle(EventLoopProxy<NativeEvent>, WindowId);
 
         impl ArcWake for TreeHandle {
@@ -417,6 +424,22 @@ impl AppWindow {
             },
             PluginHandle::new(event_loop_proxy),
         );
+
+        #[cfg(target_os = "windows")]
+        tracing::info!(
+            visible = ?window.is_visible(),
+            maximized = ?window.is_maximized(),
+            decorated = ?window.is_decorated(),
+            size = ?window.inner_size(),
+            "DIAG: WindowCreated plugins done"
+        );
+
+        // Diagnostic-only sentinel: logs every WM_PAINT/WM_SIZE arriving at the raw
+        // window before any other subclass, so a silent first-frame stall can be
+        // attributed to message delivery vs. winit dispatch. Never active unless
+        // FREYA_DIAG_WMPAINT=1 is set in the environment.
+        #[cfg(target_os = "windows")]
+        diag_wmpaint::maybe_install(&window);
 
         let input_interval = frame_interval(&window);
 
@@ -605,6 +628,7 @@ impl AppWindow {
             },
             handle,
         );
+        tracing::info!(needs_redraw, "DIAG: poll_runner completed");
         needs_redraw
     }
 
@@ -772,4 +796,50 @@ fn accent_color_preference() -> mundy::Preferences {
         )
         .unwrap_or_default()
     })
+}
+
+/// Diagnostic-only WM_PAINT/WM_SIZE sentinel for the Windows first-frame investigation.
+/// Subclasses the raw window so every paint message is logged the moment it reaches the
+/// window, before any other subclass (e.g. app frame fixes) and regardless of how winit
+/// dispatches it. Gated behind FREYA_DIAG_WMPAINT=1 so normal runs are untouched.
+#[cfg(target_os = "windows")]
+mod diag_wmpaint {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_PAINT, WM_SIZE};
+
+    const SUBCLASS_ID: usize = 0xD1A6;
+
+    pub fn maybe_install(window: &Window) {
+        if std::env::var("FREYA_DIAG_WMPAINT").as_deref() != Ok("1") {
+            return;
+        }
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = HWND(handle.hwnd.get() as _);
+        let installed = unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0) };
+        tracing::info!("DIAG: WM_PAINT sentinel installed ok={installed}");
+    }
+
+    unsafe extern "system" fn subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_PAINT {
+            tracing::info!("DIAG: WM_PAINT received at the raw window");
+        } else if msg == WM_SIZE {
+            tracing::info!("DIAG: WM_SIZE received wparam={wparam:?} lparam={lparam:?}");
+        }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
 }
