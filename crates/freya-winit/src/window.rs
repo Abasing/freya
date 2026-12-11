@@ -212,6 +212,7 @@ impl AppWindow {
     ) -> Self {
         #[cfg(feature = "hotreload")]
         let hot_reload_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tracing::info!("DIAG: AppWindow::new starting");
         let mut window_attributes = Window::default_attributes()
             .with_resizable(window_config.resizable)
             .with_window_icon(window_config.icon.take())
@@ -341,8 +342,10 @@ impl AppWindow {
 
         let mut nodes_state = NodesState::default();
 
+        tracing::info!("DIAG: initial sync_and_update starting");
         let mutations = runner.sync_and_update();
         let result = tree.apply_mutations(mutations, scale_factor as f32);
+        tracing::info!("DIAG: initial sync_and_update completed");
         if let Some(strategy) = result.auto_focus {
             tree.accessibility_diff.request_focus(strategy);
         }
@@ -359,12 +362,19 @@ impl AppWindow {
             scale_factor,
             fallback_fonts,
         );
+        tracing::info!("DIAG: initial layout completed");
 
         #[cfg(feature = "accessibility")]
         let accessibility_adapter =
             Adapter::with_event_loop_proxy(active_event_loop, &window, event_loop_proxy.clone());
 
         window.set_visible(true);
+        tracing::info!(
+            visible = ?window.is_visible(),
+            size = ?window.inner_size(),
+            minimized = ?window.is_minimized(),
+            "DIAG: window.set_visible(true) done"
+        );
 
         struct TreeHandle(EventLoopProxy<NativeEvent>, WindowId);
 

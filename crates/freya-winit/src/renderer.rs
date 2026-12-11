@@ -299,6 +299,7 @@ impl From<accesskit_winit::Event> for NativeEvent {
 
 impl ApplicationHandler<NativeEvent> for WinitRenderer {
     fn resumed(&mut self, active_event_loop: &winit::event_loop::ActiveEventLoop) {
+        tracing::info!("DIAG: renderer resumed");
         if !self.resumed {
             #[cfg(feature = "tray")]
             {
@@ -707,6 +708,7 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                 }
                 WindowEvent::RedrawRequested => {
                     let scale_factor = app.effective_scale_factor();
+                    tracing::info!("DIAG: RedrawRequested starting");
                     hotpath::measure_block!("RedrawRequested", {
                         app.measure_layout(
                             &mut self.font_collection,
@@ -785,6 +787,8 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                                 "Graphics driver lost ({error:?}), rebuilding on the same window"
                             );
                             needs_recovery = true;
+                        } else {
+                            tracing::info!("DIAG: RedrawRequested completed, frame presented");
                         }
 
                         self.plugins.send(

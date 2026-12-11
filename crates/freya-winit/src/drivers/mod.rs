@@ -332,6 +332,11 @@ impl GraphicsDriver {
             preference
         };
         tracing::info!(?preference, ?renderer, "Selecting graphics renderer");
+        tracing::info!(
+            manifest_dir = env!("CARGO_MANIFEST_DIR"),
+            raw_env = ?std::env::var("FREYA_RENDERER"),
+            "DIAG: freya-winit build info"
+        );
 
         if renderer == RendererPreference::Software {
             match software::SoftwareDriver::new(event_loop, window_attributes.clone()) {
