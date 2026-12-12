@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     fmt,
     rc::Rc,
+    time::Duration,
     time::Instant,
 };
 
@@ -521,13 +522,28 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                 }
             },
             NativeEvent::Window(NativeWindowEvent { action, window_id }) => {
+                let mut render_direct = false;
                 if let Some(app) = &mut self.windows.get_mut(&window_id) {
                     match action {
                         NativeWindowEventAction::PollRunner => {
                             let needs_redraw =
                                 app.poll_runner(&mut self.plugins, PluginHandle::new(&self.proxy));
-                            tracing::info!("DIAG: PollRunner processed needs_redraw={needs_redraw}");
-                            if needs_redraw {
+                            tracing::info!(
+                                "DIAG: PollRunner processed needs_redraw={needs_redraw} first_frame_presented={}",
+                                app.first_frame_presented
+                            );
+                            // When the WM_PAINT round-trip of `request_redraw` never comes
+                            // back, the OS paint queue is being starved (winit only
+                            // synthesizes WM_PAINT while the message queue is empty, so a
+                            // heavy wake storm can starve paints forever). Render the
+                            // frame directly on the event loop thread instead of waiting.
+                            let paint_starved = app
+                                .redraw_requested_at
+                                .is_some_and(|at| at.elapsed() > Duration::from_millis(100));
+                            if !app.first_frame_presented || (needs_redraw && paint_starved) {
+                                render_direct = true;
+                            } else if needs_redraw {
+                                app.redraw_requested_at = Some(Instant::now());
                                 app.window.request_redraw();
                             }
                         }
@@ -587,6 +603,9 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                             app.queue_platform_events(vec![platform_event]);
                         }
                     }
+                }
+                if render_direct {
+                    self.render_frame_direct(window_id);
                 }
             }
         }
@@ -712,6 +731,7 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                 WindowEvent::RedrawRequested => {
                     let scale_factor = app.effective_scale_factor();
                     tracing::info!("DIAG: RedrawRequested starting");
+                    app.redraw_requested_at = None;
                     hotpath::measure_block!("RedrawRequested", {
                         app.measure_layout(
                             &mut self.font_collection,
@@ -792,6 +812,7 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                             needs_recovery = true;
                         } else {
                             tracing::info!("DIAG: RedrawRequested completed, frame presented");
+                            app.first_frame_presented = true;
                         }
 
                         self.plugins.send(
@@ -1095,4 +1116,182 @@ fn subscribe_preferences(proxy: EventLoopProxy<NativeEvent>) {
         let _ = proxy.send_event(NativeEvent::Preferences(prefs));
     });
     std::mem::forget(subscription);
+}
+
+impl WinitRenderer {
+    /// Renders and presents a frame directly on the event loop thread,
+    /// bypassing the WM_PAINT round-trip entirely. Used for the first frame
+    /// and as the fallback when the OS paint queue starves `request_redraw`.
+    fn render_frame_direct(&mut self, window_id: WindowId) -> bool {
+        let Some(app) = self.windows.get_mut(&window_id) else {
+            return false;
+        };
+        let scale_factor = app.effective_scale_factor();
+        tracing::info!(
+            "DIAG: direct render starting first_frame_presented={}",
+            app.first_frame_presented
+        );
+        hotpath::measure_block!("DirectRender", {
+                        app.measure_layout(
+                            &mut self.font_collection,
+                            &self.font_manager,
+                            &self.fallback_fonts,
+                            &mut self.plugins,
+                            PluginHandle::new(&self.proxy),
+                        );
+
+                        let resource_cache = app.driver.resource_cache_usage();
+                        let present_result = app.driver.present(
+                            app.window.inner_size().cast(),
+                            &app.window,
+                            |surface| {
+                                self.plugins.send(
+                                    PluginEvent::BeforeRender {
+                                        window: &app.window,
+                                        canvas: surface.canvas(),
+                                        font_collection: &self.font_collection,
+                                        tree: &app.tree,
+                                    },
+                                    PluginHandle::new(&self.proxy),
+                                );
+
+                                let render_pipeline = RenderPipeline {
+                                    font_collection: &mut self.font_collection,
+                                    font_manager: &self.font_manager,
+                                    tree: &app.tree,
+                                    canvas: surface.canvas(),
+                                    scale_factor,
+                                    background: app.background,
+                                };
+
+                                render_pipeline.render();
+
+                                let cached_assets = app.runner.with_root_context(|| {
+                                    AssetCacher::try_get()
+                                        .map(|asset_cacher| asset_cacher.cached_size())
+                                        .unwrap_or_default()
+                                });
+                                let metrics = Metrics::new(
+                                    &app.runner,
+                                    &app.tree,
+                                    cached_assets,
+                                    resource_cache,
+                                );
+
+                                self.plugins.send(
+                                    PluginEvent::AfterRender {
+                                        window: &app.window,
+                                        canvas: surface.canvas(),
+                                        font_collection: &self.font_collection,
+                                        tree: &app.tree,
+                                        animation_clock: &app.animation_clock,
+                                        metrics,
+                                    },
+                                    PluginHandle::new(&self.proxy),
+                                );
+
+                                for render_callback in app.render_callbacks.drain(..) {
+                                    render_callback(&mut *surface);
+                                }
+
+                                self.plugins.send(
+                                    PluginEvent::BeforePresenting {
+                                        window: &app.window,
+                                        font_collection: &self.font_collection,
+                                        tree: &app.tree,
+                                    },
+                                    PluginHandle::new(&self.proxy),
+                                );
+                            },
+                        );
+                        if let Err(error) = present_result {
+                            tracing::warn!(
+                                "Graphics driver lost during direct render ({error:?}); the next requested redraw will rebuild it"
+                            );
+                        } else {
+                            tracing::info!("DIAG: direct render completed, frame presented");
+                            app.first_frame_presented = true;
+                            app.redraw_requested_at = None;
+                        }
+
+                        self.plugins.send(
+                            PluginEvent::AfterPresenting {
+                                window: &app.window,
+                                font_collection: &self.font_collection,
+                                tree: &app.tree,
+                            },
+                            PluginHandle::new(&self.proxy),
+                        );
+
+                        self.plugins.send(
+                            PluginEvent::BeforeAccessibility {
+                                window: &app.window,
+                                font_collection: &self.font_collection,
+                                tree: &app.tree,
+                            },
+                            PluginHandle::new(&self.proxy),
+                        );
+
+                        match app.accessibility_tasks_for_next_render.take() {
+                            AccessibilityTask::ProcessUpdate { mode } => {
+                                app.process_accessibility_update(mode);
+                            }
+                            #[cfg(feature = "accessibility")]
+                            AccessibilityTask::Init => {
+                                let title = app.window.title();
+                                let update = app.accessibility.init(&mut app.tree, &title);
+                                app.platform
+                                    .focused_accessibility_id
+                                    .set_if_modified(update.focus);
+                                let node_id = app.accessibility.focused_node_id().unwrap();
+                                let layout_node = app.tree.layout.get(&node_id).unwrap();
+                                let focused_node = AccessibilityTree::create_node(
+                                    node_id,
+                                    layout_node,
+                                    &app.tree,
+                                    &title,
+                                );
+                                app.window.set_ime_allowed(is_ime_role(focused_node.role()));
+                                app.platform
+                                    .focused_accessibility_node
+                                    .set_if_modified(focused_node);
+
+                                let area = layout_node.visible_area();
+                                app.window.set_ime_cursor_area(
+                                    LogicalPosition::new(area.min_x(), area.min_y()),
+                                    LogicalSize::new(area.width(), area.height()),
+                                );
+
+                                #[cfg(feature = "accessibility")]
+                                {
+                                    app.screen_reader.set(true);
+                                    app.accessibility_adapter.update_if_active(|| update);
+                                }
+                            }
+                            AccessibilityTask::None => {}
+                        }
+
+                        self.plugins.send(
+                            PluginEvent::AfterAccessibility {
+                                window: &app.window,
+                                font_collection: &self.font_collection,
+                                tree: &app.tree,
+                            },
+                            PluginHandle::new(&self.proxy),
+                        );
+
+                        app.ticker_sender.notify();
+
+                        self.plugins.send(
+                            PluginEvent::AfterRedraw {
+                                window: &app.window,
+                                font_collection: &self.font_collection,
+                                tree: &app.tree,
+                            },
+                            PluginHandle::new(&self.proxy),
+                        );
+                    
+        });
+        app.first_frame_presented
+    }
 }

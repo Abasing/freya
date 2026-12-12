@@ -123,6 +123,12 @@ pub struct AppWindow {
     pub(crate) send_mouse_move_on_next_layout: bool,
     pub(crate) event_buffer: EventBuffer<PlatformEvent, Instant>,
 
+    /// Set once the very first frame has been presented to the screen.
+    pub(crate) first_frame_presented: bool,
+    /// When the last `request_redraw` was sent and has not yet come back as
+    /// `RedrawRequested`. Used to detect the OS paint queue starving frames.
+    pub(crate) redraw_requested_at: Option<Instant>,
+
     pub(crate) render_callbacks: Vec<RenderCallback>,
 
     pub(crate) waker: Waker,
@@ -454,6 +460,11 @@ impl AppWindow {
             process_layout_on_next_render: true,
             send_mouse_move_on_next_layout: false,
             event_buffer: EventBuffer::new(input_interval),
+
+            first_frame_presented: false,
+            // The explicit first-frame request_redraw was sent just above;
+            // remember it so the renderer can detect paint-queue starvation.
+            redraw_requested_at: Some(Instant::now()),
 
             render_callbacks: Vec::new(),
 
