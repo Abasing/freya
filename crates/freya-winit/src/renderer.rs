@@ -524,7 +524,10 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                 if let Some(app) = &mut self.windows.get_mut(&window_id) {
                     match action {
                         NativeWindowEventAction::PollRunner => {
-                            if app.poll_runner(&mut self.plugins, PluginHandle::new(&self.proxy)) {
+                            let needs_redraw =
+                                app.poll_runner(&mut self.plugins, PluginHandle::new(&self.proxy));
+                            tracing::info!("DIAG: PollRunner processed needs_redraw={needs_redraw}");
+                            if needs_redraw {
                                 app.window.request_redraw();
                             }
                         }

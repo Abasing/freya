@@ -418,6 +418,12 @@ impl AppWindow {
             PluginHandle::new(event_loop_proxy),
         );
 
+        // Don't rely on the OS delivering an initial WM_PAINT for the first
+        // frame; request it explicitly so the window always presents its
+        // initial layout.
+        window.request_redraw();
+        tracing::info!("DIAG: explicit first-frame request_redraw sent");
+
         let input_interval = frame_interval(&window);
 
         AppWindow {
