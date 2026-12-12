@@ -822,7 +822,7 @@ mod diag_wmpaint {
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return;
         };
-        let hwnd = HWND(handle.hwnd.get() as _);
+        let hwnd = handle.hwnd.get() as HWND;
         let installed = unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID, 0) };
         tracing::info!("DIAG: WM_PAINT sentinel installed ok={installed}");
     }
