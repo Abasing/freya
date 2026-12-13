@@ -578,28 +578,33 @@ impl AppWindow {
             }
         }
 
+        // The pinned future holds a mutable borrow of the runner until this
+        // block ends, so poll here and evaluate the echo verdict below, after
+        // the borrow is released.
+        let mut handle_events_ready = false;
         {
             let mut observer = plugins.tasks_poll_observer(&self.window, handle.clone());
             let future = std::pin::pin!(self.runner.handle_events_with(&mut observer));
-            if future.poll(&mut context).is_ready() {
+            handle_events_ready = future.poll(&mut context).is_ready();
+        }
+        if handle_events_ready {
+            freya_core::lifecycle::task::diag_storm::log_wake(
+                "poll_runner Ready self-wake",
+                || format!("first_frame_presented={}", self.first_frame_presented),
+            );
+            // A render pass that writes its own scope's state keeps re-dirtying
+            // itself forever; re-scheduling only that echo spins the event loop
+            // at pump speed and starves the platform paint queue (WM_PAINT is
+            // only synthesized while the queue is empty). Skip the wake when
+            // nothing else is pending; those scopes still run on the next
+            // external event like any other dirty scope.
+            if self.runner.dirty_is_only_render_echo() {
                 freya_core::lifecycle::task::diag_storm::log_wake(
-                    "poll_runner Ready self-wake",
+                    "self-wake suppressed (render echo)",
                     || format!("first_frame_presented={}", self.first_frame_presented),
                 );
-                // A render pass that writes its own scope's state keeps re-dirtying
-                // itself forever; re-scheduling only that echo spins the event loop
-                // at pump speed and starves the platform paint queue (WM_PAINT is
-                // only synthesized while the queue is empty). Skip the wake when
-                // nothing else is pending; those scopes still run on the next
-                // external event like any other dirty scope.
-                if self.runner.dirty_is_only_render_echo() {
-                    freya_core::lifecycle::task::diag_storm::log_wake(
-                        "self-wake suppressed (render echo)",
-                        || format!("first_frame_presented={}", self.first_frame_presented),
-                    );
-                } else {
-                    self.waker.wake_by_ref();
-                }
+            } else {
+                self.waker.wake_by_ref();
             }
         }
         self.runner.handle_events_immediately_with(
