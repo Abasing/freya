@@ -14,7 +14,10 @@ use std::{
     },
     sync::{
         Arc,
-        atomic::Ordering,
+        atomic::{
+            AtomicBool,
+            Ordering,
+        },
     },
     task::{
         Context,
@@ -333,6 +336,7 @@ struct InnerGlobalTasks {
     tasks: RefCell<FxHashMap<TaskId, Rc<RefCell<LocalBoxFuture<'static, ()>>>>>,
     next_id: Cell<u64>,
     waker: Waker,
+    nudge_pending: AtomicBool,
 }
 
 impl InnerGlobalTasks {
@@ -358,6 +362,7 @@ impl GlobalTasks {
                 tasks: RefCell::default(),
                 next_id: Cell::default(),
                 waker,
+                nudge_pending: AtomicBool::new(false),
             }),
         }
     }
@@ -381,6 +386,14 @@ impl GlobalTasks {
         }
     }
 
+    /// Wake the event loop so scheduled work makes progress. Coalesced: at most
+    /// one nudge is in flight at a time.
+    pub fn nudge(&self) {
+        if !self.inner.nudge_pending.swap(true, Ordering::AcqRel) {
+            self.inner.waker.wake_by_ref();
+        }
+    }
+
     /// Cancel all tasks before the event loop is dropped.
     pub fn clear(&self) {
         let _removed_tasks = take(&mut *self.inner.tasks.borrow_mut());
@@ -388,6 +401,7 @@ impl GlobalTasks {
 
     /// Poll all event-loop tasks that were scheduled before this call.
     pub fn poll(&self) {
+        self.inner.nudge_pending.store(false, Ordering::Release);
         let task_ids: Vec<_> = self.inner.tasks.borrow().keys().copied().collect();
         let mut context = Context::from_waker(&self.inner.waker);
 

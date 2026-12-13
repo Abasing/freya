@@ -163,6 +163,9 @@ pub struct Runner {
     pub scopes_storages: Rc<RefCell<FxHashMap<ScopeId, ScopeStorage>>>,
 
     pub(crate) dirty_scopes: FxHashSet<ScopeId>,
+    /// Scopes that wrote their own state during their latest render pass.
+    /// See [`Self::dirty_is_only_render_echo`].
+    pub(crate) echo_scopes: FxHashSet<ScopeId>,
     pub(crate) dirty_tasks: VecDeque<TaskId>,
 
     pub node_to_scope: FxHashMap<NodeId, ScopeId>,
@@ -261,6 +264,7 @@ impl Runner {
 
             dirty_tasks: VecDeque::default(),
             dirty_scopes: FxHashSet::from_iter([ScopeId::ROOT]),
+            echo_scopes: FxHashSet::default(),
 
             tasks: Rc::default(),
 
@@ -652,6 +656,23 @@ impl Runner {
         self.poll_dirty_tasks(observer);
     }
 
+    /// Whether the runner's pending dirt is nothing but render-echo scopes and
+    /// there are no pending tasks.
+    ///
+    /// A component writing its own state while being rendered re-dirties itself
+    /// on every pass; re-scheduling only that echo spins the event loop at pump
+    /// speed and starves the platform paint queue. Callers use this to skip a
+    /// redundant self-schedule; echo scopes still run on the next external event
+    /// like any other dirty scope.
+    pub fn dirty_is_only_render_echo(&self) -> bool {
+        self.dirty_tasks.is_empty()
+            && !self.dirty_scopes.is_empty()
+            && self
+                .dirty_scopes
+                .iter()
+                .all(|scope_id| self.echo_scopes.contains(scope_id))
+    }
+
     /// Poll the dirty tasks, notifying the observer around the batch.
     fn poll_dirty_tasks(&mut self, observer: &mut dyn FnMut(TasksPollStage)) {
         if self.dirty_tasks.is_empty() {
@@ -701,6 +722,7 @@ impl Runner {
         #[cfg(all(debug_assertions, feature = "debug-integrity"))]
         self.verify_scopes_integrity();
 
+        self.echo_scopes.clear();
         let mut mutations = Mutations::default();
         let mut pending_reorders = FxHashMap::default();
 
@@ -726,6 +748,7 @@ impl Runner {
 
             let scope_id = scope_rc.borrow().id;
 
+            let render_guard = crate::lifecycle::render_echo::begin_render(scope_id);
             let element = CurrentContext::run_with_reactive(self.create_context(scope_id), || {
                 let scope = scope_rc.borrow();
                 #[cfg(feature = "hotreload")]
@@ -737,6 +760,10 @@ impl Runner {
                     (scope.comp)(scope.props.clone())
                 }
             });
+            if crate::lifecycle::render_echo::end_render(scope_id, render_guard) {
+                self.echo_scopes.insert(scope_id);
+                crate::lifecycle::render_echo::log_echo(scope_id);
+            }
 
             let path_element = PathElement::from_element(vec![0], element);
             let mut diff = Diff::default();
@@ -886,6 +913,7 @@ impl Runner {
 
                 let scope_rc = self.scopes.get(&assigned_scope_id).cloned().unwrap();
 
+                let render_guard = crate::lifecycle::render_echo::begin_render(assigned_scope_id);
                 let element = hotpath::measure_block!("Scope Rendering", {
                     CurrentContext::run_with_reactive(
                         self.create_context(assigned_scope_id),
@@ -902,6 +930,10 @@ impl Runner {
                         },
                     )
                 });
+                if crate::lifecycle::render_echo::end_render(assigned_scope_id, render_guard) {
+                    self.echo_scopes.insert(assigned_scope_id);
+                    crate::lifecycle::render_echo::log_echo(assigned_scope_id);
+                }
 
                 let path_element = PathElement::from_element(vec![0], element);
                 let mut diff = Diff::default();

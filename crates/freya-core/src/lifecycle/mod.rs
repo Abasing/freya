@@ -6,6 +6,7 @@ pub mod global_context;
 pub mod memo;
 pub mod reactive;
 pub mod readable;
+pub mod render_echo;
 pub mod state;
 pub mod task;
 pub mod writable;

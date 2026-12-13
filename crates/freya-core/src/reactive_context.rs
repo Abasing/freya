@@ -68,12 +68,24 @@ impl ReactiveContext {
                 self_rc: None,
 
                 update: Rc::new(move || {
+                    crate::lifecycle::render_echo::note_write(scope_id);
                     crate::lifecycle::task::diag_storm::log_wake("MarkScopeAsDirty", || {
                         format!("scope_id={scope_id:?}")
                     });
                     sender
                         .unbounded_send(Message::MarkScopeAsDirty(scope_id))
                         .unwrap();
+                    // A write outside of a runner pass would otherwise sit in the
+                    // runner channel until the next pump event. Nudge the global
+                    // task waker (it posts a pump event, which is followed by a
+                    // runner pass) so async results reach the screen at once.
+                    // Writes inside a pass are handled by that pass or its
+                    // self-wake; render-echo writes are gated separately.
+                    if !crate::lifecycle::render_echo::in_runner_pass()
+                        && let Some(tasks) = crate::lifecycle::task::GlobalTasks::try_get()
+                    {
+                        tasks.nudge();
+                    }
                 }),
                 subscriptions: Vec::default(),
             }),

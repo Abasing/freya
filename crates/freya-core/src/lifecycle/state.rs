@@ -461,6 +461,7 @@ impl<T: 'static> State<T> {
     /// Prefer [State::try_write], here conflicting borrows are only detected at runtime.
     pub fn try_write_unchecked(&self) -> Option<WriteRef<'static, T>> {
         let subscribers = self.subscribers.try_write().ok()?;
+        crate::lifecycle::render_echo::diag_state_notify::<T>();
         subscribers.borrow_mut().retain(|s| s.notify());
         self.key.try_write().ok()
     }
@@ -601,6 +602,7 @@ impl<T: 'static> State<T> {
     /// Notify all subscribers that the state has changed.
     #[track_caller]
     pub(crate) fn notify(&self) {
+        crate::lifecycle::render_echo::diag_state_notify::<T>();
         self.subscribers.write().borrow_mut().retain(|s| s.notify());
     }
 }

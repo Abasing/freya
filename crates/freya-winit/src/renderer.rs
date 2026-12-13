@@ -400,6 +400,15 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
         match event {
             NativeEvent::Generic(NativeGenericEvent::PollFutures) => {
                 GlobalTasks::get().poll();
+                // Follow global-task progress with a runner pass so state writes
+                // from tasks are rendered even while the runner's self-wake chain
+                // is resting.
+                for window_id in self.windows.keys().copied().collect::<Vec<_>>() {
+                    let _ = self.proxy.send_event(NativeEvent::Window(NativeWindowEvent {
+                        window_id,
+                        action: NativeWindowEventAction::PollRunner,
+                    }));
+                }
             }
             NativeEvent::Preferences(prefs) => {
                 for app in self.windows.values_mut() {
