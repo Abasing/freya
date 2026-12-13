@@ -68,6 +68,9 @@ impl ReactiveContext {
                 self_rc: None,
 
                 update: Rc::new(move || {
+                    crate::lifecycle::task::diag_storm::log_wake("MarkScopeAsDirty", || {
+                        format!("scope_id={scope_id:?}")
+                    });
                     sender
                         .unbounded_send(Message::MarkScopeAsDirty(scope_id))
                         .unwrap();

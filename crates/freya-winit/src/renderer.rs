@@ -528,10 +528,20 @@ impl ApplicationHandler<NativeEvent> for WinitRenderer {
                         NativeWindowEventAction::PollRunner => {
                             let needs_redraw =
                                 app.poll_runner(&mut self.plugins, PluginHandle::new(&self.proxy));
-                            tracing::info!(
-                                "DIAG: PollRunner processed needs_redraw={needs_redraw} first_frame_presented={}",
-                                app.first_frame_presented
-                            );
+                            {
+                                use std::sync::atomic::{
+                                    AtomicU64,
+                                    Ordering,
+                                };
+                                static POLLS: AtomicU64 = AtomicU64::new(0);
+                                let n = POLLS.fetch_add(1, Ordering::Relaxed);
+                                if n % 512 == 0 {
+                                    tracing::info!(
+                                        "DIAG: PollRunner processed #{n} needs_redraw={needs_redraw} first_frame_presented={}",
+                                        app.first_frame_presented
+                                    );
+                                }
+                            }
                             // When the WM_PAINT round-trip of `request_redraw` never comes
                             // back, the OS paint queue is being starved (winit only
                             // synthesizes WM_PAINT while the message queue is empty, so a

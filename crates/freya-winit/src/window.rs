@@ -386,6 +386,9 @@ impl AppWindow {
 
         impl ArcWake for TreeHandle {
             fn wake_by_ref(arc_self: &Arc<Self>) {
+                freya_core::lifecycle::task::diag_storm::log_wake("TreeHandle->PollRunner", || {
+                    format!("window_id={:?}", arc_self.1)
+                });
                 _ = arc_self
                     .0
                     .send_event(NativeEvent::Window(NativeWindowEvent {
@@ -578,6 +581,10 @@ impl AppWindow {
             let mut observer = plugins.tasks_poll_observer(&self.window, handle.clone());
             let future = std::pin::pin!(self.runner.handle_events_with(&mut observer));
             if future.poll(&mut context).is_ready() {
+                freya_core::lifecycle::task::diag_storm::log_wake(
+                    "poll_runner Ready self-wake",
+                    || format!("first_frame_presented={}", self.first_frame_presented),
+                );
                 self.waker.wake_by_ref();
             }
         }

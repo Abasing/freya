@@ -40,6 +40,61 @@ use crate::{
     scope_id::ScopeId,
 };
 
+/// Diag O instrumentation: one shared counter for every wake path that feeds the
+/// runner, with sampled logs that name the site and, for tasks, the spawn-site
+/// type name. Release-build safe: no backtraces, just `type_name`.
+pub mod diag_storm {
+    use std::collections::HashMap;
+    use std::sync::atomic::{
+        AtomicU64,
+        Ordering,
+    };
+    use std::sync::{
+        Mutex,
+        OnceLock,
+    };
+
+    static TASK_TYPES: OnceLock<Mutex<HashMap<u64, &'static str>>> = OnceLock::new();
+    static GLOBAL_TYPES: OnceLock<Mutex<HashMap<u64, &'static str>>> = OnceLock::new();
+    static WAKES: AtomicU64 = AtomicU64::new(0);
+
+    fn insert(
+        cell: &'static OnceLock<Mutex<HashMap<u64, &'static str>>>,
+        id: u64,
+        name: &'static str,
+    ) {
+        if let Ok(mut map) = cell.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            if map.len() < 50_000 {
+                map.insert(id, name);
+            }
+        }
+    }
+
+    /// Record the spawn-site type of a window task.
+    pub fn tag_task(id: u64, name: &'static str) {
+        insert(&TASK_TYPES, id, name);
+    }
+
+    /// Record the spawn-site type of a global task.
+    pub fn tag_global(id: u64, name: &'static str) {
+        insert(&GLOBAL_TYPES, id, name);
+    }
+
+    pub fn lookup(global: bool, id: u64) -> Option<&'static str> {
+        let cell = if global { &GLOBAL_TYPES } else { &TASK_TYPES };
+        let map = cell.get()?.lock().ok()?;
+        map.get(&id).copied()
+    }
+
+    /// Count a wake and, every 2048th, log which site fired with its detail.
+    pub fn log_wake(site: &str, detail: impl FnOnce() -> String) {
+        let n = WAKES.fetch_add(1, Ordering::Relaxed);
+        if n % 2048 == 0 {
+            tracing::warn!("DIAG: wake #{n} via {site} {}", detail());
+        }
+    }
+}
+
 /// Spawn an event-loop task with global context that survives window closure.
 /// It has no component context and must not retain window-owned state.
 ///
@@ -96,6 +151,7 @@ pub fn spawn_in_scope(
     let scope_id = scope_id.into().unwrap_or_else(current_scope_id);
     CurrentContext::with(|context| {
         let task_id = TaskId(context.task_id_counter.fetch_add(1, Ordering::Relaxed));
+        diag_storm::tag_task(task_id.0, std::any::type_name_of_val(&future));
         context.tasks.borrow_mut().insert(
             task_id,
             Rc::new(RefCell::new(Task {
@@ -244,6 +300,11 @@ pub struct TaskWaker {
 
 impl ArcWake for TaskWaker {
     fn wake_by_ref(arc_self: &Arc<Self>) {
+        diag_storm::log_wake("TaskWaker", || {
+            let ty = diag_storm::lookup(false, arc_self.task_id.0).unwrap_or("<untagged>");
+            let ty = ty.get(..400).unwrap_or(ty);
+            format!("task_id={:?} spawned_from={ty}", arc_self.task_id)
+        });
         _ = arc_self
             .sender
             .unbounded_send(Message::PollTask(arc_self.task_id));
@@ -305,6 +366,7 @@ impl GlobalTasks {
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> TaskHandle {
         let task_id = TaskId(self.inner.next_id.get());
         self.inner.next_id.set(self.inner.next_id.get() + 1);
+        diag_storm::tag_global(task_id.0, std::any::type_name_of_val(&future));
 
         self.inner
             .tasks
